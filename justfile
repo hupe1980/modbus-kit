@@ -29,7 +29,8 @@ test:
 lint:
     cargo fmt --all -- --check
     cargo clippy --locked --workspace --all-targets
-    RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps -p modbus-kit
+    # As docs.rs builds it: nightly, every feature, `--cfg docsrs`.
+    RUSTDOCFLAGS="-D warnings --cfg docsrs" cargo +nightly doc --locked --all-features --no-deps -p modbus-kit
 
 fmt:
     cargo fmt --all

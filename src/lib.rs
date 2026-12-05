@@ -1,6 +1,6 @@
 #![no_std]
 #![doc = include_str!("../README.md")]
-#![cfg_attr(docsrs, feature(doc_auto_cfg))]
+#![cfg_attr(docsrs, feature(doc_cfg))]
 // Decoding untrusted bytes must never panic: no indexing, unwrap, expect or panic outside tests.
 #![cfg_attr(
     not(test),
