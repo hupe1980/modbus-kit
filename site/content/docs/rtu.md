@@ -64,8 +64,9 @@ straggler from a failed exchange does not end up in the next one.
 A PC does not see t1.5 reliably: USB adapters deliver bytes in batches. modbus-kit
 therefore does **not** split frames by timing. It finds the reply by its content: the
 expected unit and function, the length that the function and byte count imply, and the
-CRC. A leading `0x00` some adapters produce, a cut frame, or noise are skipped one byte at
-a time until a frame with a correct CRC appears. Only replies to user-defined function
+CRC. A leading `0x00` some adapters produce, a cut frame, noise, or a byte count that
+contradicts the request are skipped one byte at a time until a frame with a correct CRC
+appears, so a genuine reply right behind garbage is still found. Only replies to user-defined function
 codes, whose length nothing in the frame announces, end on a silence of t3.5.
 
 ## Serial gateways
@@ -79,6 +80,67 @@ Gateways come in two kinds:
   before the next request after the connection fails, and never repeats a request.
 
 If a gateway answers nothing, it is usually the other kind.
+
+To build one, `examples/gateway.rs` forwards Modbus TCP requests to an RTU line in about
+sixty lines, answering exception 0B when a device stays silent.
+
+## RS-485 direction (DE/RE)
+
+Most USB adapters switch the transceiver's direction by themselves, and so does Linux's
+RS-485 mode for UARTs that support it. When a GPIO drives DE/RE instead, wrap the port:
+drive it before writing, release it once the frame has left the wire.
+
+{% <rust> %}
+```rust
+use std::io::{Read, Result, Write};
+
+/// A port whose transceiver is enabled by `drive(true)` and released by `drive(false)`.
+struct Rs485<P, F: FnMut(bool)> {
+    port: P,
+    drive: F,
+}
+
+impl<P: Read, F: FnMut(bool)> Read for Rs485<P, F> {
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
+        self.port.read(buf)
+    }
+}
+
+impl<P: Write, F: FnMut(bool)> Write for Rs485<P, F> {
+    fn write(&mut self, buf: &[u8]) -> Result<usize> {
+        (self.drive)(true);
+        self.port.write(buf)
+    }
+    fn flush(&mut self) -> Result<()> {
+        // The flush must wait until the last bit is sent (tcdrain on Linux).
+        let result = self.port.flush();
+        (self.drive)(false);
+        result
+    }
+}
+# let _ = Rs485 { port: std::io::sink(), drive: |_| {} };
+```
+{% </rust> %}
+
+`RtuClient` flushes after every frame, so the line is released before the reply comes.
+
+## See the bytes
+
+`with_trace` shows every frame sent and every byte received, noise included; a timeout
+also names why received bytes were discarded (see
+[Troubleshooting](@/docs/troubleshooting.md#every-request-times-out)).
+
+{% <rust> %}
+```rust,no_run
+# let port = std::fs::File::open("/dev/null")?;
+use modbus_kit::{RtuClient, hex};
+
+let mut bus = RtuClient::new(port, 9600).with_trace(|dir, bytes| eprintln!("{dir} {}", hex(bytes)));
+// tx 11 03 00 6b 00 03 76 87
+// rx 11 03 06 02 2b 00 00 00 64 c8 ba
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+{% </rust> %}
 
 ## Line settings
 

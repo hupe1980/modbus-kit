@@ -468,18 +468,18 @@ impl fmt::Display for Request<'_> {
                 write!(f, "write {value} to holding register {address}")
             }
             Self::WriteMultipleCoils { address, values } => {
-                write!(f, "write {} coils at {address}", values.len())
+                write!(f, "write {} at {address}", Count(values.len(), "coil"))
             }
             Self::WriteMultipleRegisters { address, values } => {
-                write!(f, "write {} holding registers at {address}", values.len())
+                write!(f, "write {} at {address}", Count(values.len(), "holding register"))
             }
             Self::MaskWriteRegister { address, and_mask, or_mask } => {
                 write!(f, "mask holding register {address} with and {and_mask:#06x} or {or_mask:#06x}")
             }
             Self::ReadWriteMultipleRegisters { read, write_address, values } => write!(
                 f,
-                "write {} holding registers at {write_address}, then read {}",
-                values.len(),
+                "write {} at {write_address}, then read {}",
+                Count(values.len(), "holding register"),
                 Plural(read, "holding register")
             ),
             Self::ReadDeviceIdentification { code, object } => {
@@ -492,12 +492,21 @@ impl fmt::Display for Request<'_> {
     }
 }
 
+/// `n` and the noun, plural unless `n` is 1.
+struct Count(usize, &'static str);
+
+impl fmt::Display for Count {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let s = if self.0 == 1 { "" } else { "s" };
+        write!(f, "{} {}{s}", self.0, self.1)
+    }
+}
+
+/// A span's count and noun, and its address.
 struct Plural(Span, &'static str);
 
 impl fmt::Display for Plural {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let (span, noun) = (self.0, self.1);
-        let s = if span.count() == 1 { "" } else { "s" };
-        write!(f, "{} {noun}{s} at {}", span.count(), span.address())
+        write!(f, "{} at {}", Count(self.0.count().into(), self.1), self.0.address())
     }
 }

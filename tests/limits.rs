@@ -104,17 +104,22 @@ fn messages_name_function_limit_and_value() {
     let e = Request::read_input_registers(0xFFFF, 2).unwrap_err();
     assert_eq!(e.to_string(), "read input registers (0x04): address 65535 + count 2 runs past 0xFFFF");
     assert_eq!(Exception::from(0x0B).to_string(), "gateway target device failed to respond (0x0b)");
-    assert_eq!(FunctionCode(0x2B).to_string(), "read device identification (0x2b)");
+    assert_eq!(FunctionCode(0x2B).to_string(), "encapsulated interface (0x2b)");
 }
 
 #[test]
 fn requests_display_on_one_line() {
-    let cases: [(Request<'_>, &str); 6] = [
+    let cases: [(Request<'_>, &str); 8] = [
         (Request::read_holding_registers(40_000, 1).unwrap(), "read 1 holding register at 40000"),
         (Request::read_coils(0, 8).unwrap(), "read 8 coils at 0"),
         (Request::write_single_coil(3, true), "switch coil 3 on"),
         (Request::write_single_register(40_100, 50), "write 50 to holding register 40100"),
         (Request::write_multiple_registers(40_100, &[50, 1]).unwrap(), "write 2 holding registers at 40100"),
+        (Request::write_multiple_coils(7, &[true]).unwrap(), "write 1 coil at 7"),
+        (
+            Request::read_write_multiple_registers(0, 1, 9, &[5]).unwrap(),
+            "write 1 holding register at 9, then read 1 holding register at 0",
+        ),
         (
             Request::read_device_identification(ReadDeviceIdCode::Basic, 0),
             "read device identification (basic) from object 0x00",
@@ -189,4 +194,28 @@ fn a_response_outside_its_function_range_is_refused() {
     assert!(matches!(none.encode(&mut out), Err(EncodeError::Invalid(_))));
     let none = Response::WriteMultipleRegisters { address: 0, count: 124 };
     assert!(matches!(none.encode(&mut out), Err(EncodeError::Invalid(_))));
+}
+
+#[test]
+fn padding_bits_go_out_as_zero_whatever_the_input() {
+    let bits = modbus_kit::pdu::Bits::from_packed(&[0xFF], 3).unwrap();
+    let mut out = [0; MAX_PDU];
+    let n = Request::write_multiple_coils(0, bits).unwrap().encode(&mut out).unwrap();
+    assert_eq!(&out[..n], hex("0F 00 00 00 03 01 07"));
+    let n = modbus_kit::Response::ReadCoils(bits).encode(&mut out).unwrap();
+    assert_eq!(&out[..n], hex("01 01 07"));
+}
+
+#[test]
+fn a_vec_is_accepted_where_a_slice_is() {
+    let regs = vec![1u16, 2];
+    let coils = vec![true, false];
+    assert!(Request::write_multiple_registers(0, &regs).is_ok());
+    assert!(Request::write_multiple_coils(0, &coils).is_ok());
+}
+
+#[test]
+fn acknowledge_is_not_retryable_busy_is() {
+    assert!(!Exception::Acknowledge.is_retryable(), "the device is still executing it");
+    assert!(Exception::ServerDeviceBusy.is_retryable());
 }

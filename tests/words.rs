@@ -58,3 +58,11 @@ fn text_is_escaped_and_trimmed() {
     assert_eq!(text(&hostile).copy_to(&mut out), 6);
     assert_eq!(&out[..6], b"\x1b[2J\nA", "raw bytes stay available");
 }
+
+#[test]
+fn quotes_are_escaped_in_debug_only() {
+    let text = modbus_kit::words::text(&[0x2241, 0x2200]);
+    assert_eq!(text.to_string(), "\"A\"");
+    assert_eq!(format!("{text:?}"), r#""\"A\"""#);
+    assert_eq!(format!("{:?}", modbus_kit::Escaped(b"a\"b")), r#""a\"b""#);
+}

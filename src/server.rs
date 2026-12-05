@@ -151,6 +151,7 @@ impl<H: Handler + ?Sized> Handler for &mut H {
 enum Framing {
     Tcp,
     Rtu,
+    RtuOverTcp,
 }
 
 /// A Modbus server's protocol state. See the [module documentation](self).
@@ -177,9 +178,13 @@ impl Server {
         Ok(Self { framing: Framing::Rtu, units })
     }
 
-    /// RTU framing over TCP, at `address` (1–247).
+    /// RTU framing over TCP, at `address` (1–247). A pause inside a request is the network,
+    /// not the end of the frame: [`Self::idle`] only completes custom functions here.
     pub const fn rtu_over_tcp(address: u8) -> Result<Self, InvalidUnit> {
-        Self::rtu(address)
+        match Self::rtu(address) {
+            Ok(server) => Ok(Self { framing: Framing::RtuOverTcp, ..server }),
+            Err(e) => Err(e),
+        }
     }
 
     /// Answer exactly these units. On the RTU framings 0 (broadcast) and 248–255 are
@@ -188,7 +193,7 @@ impl Server {
     pub fn units(mut self, units: impl IntoIterator<Item = u8>) -> Self {
         self.units = ByteSet::EMPTY;
         for unit in units {
-            if self.framing == Framing::Rtu && (unit == 0 || UnitId(unit).is_reserved_on_serial()) {
+            if self.framing != Framing::Tcp && (unit == 0 || UnitId(unit).is_reserved_on_serial()) {
                 continue;
             }
             self.units.insert(unit);
@@ -211,14 +216,15 @@ impl Server {
     ) -> Served {
         match self.framing {
             Framing::Tcp => self.receive_tcp(buf, handler, out),
-            Framing::Rtu => self.receive_rtu(buf, handler, out),
+            Framing::Rtu | Framing::RtuOverTcp => self.receive_rtu(buf, handler, out),
         }
     }
 
     /// The line has been quiet for at least 3.5 characters (RTU): whatever is buffered is
     /// all there is. Serves a request with a custom function (whose length only silence
-    /// tells) and drops bytes that will never form a frame, up to the next intact request
-    /// if one is buffered. On TCP the same as [`Self::receive`].
+    /// tells) and, on a serial line, drops bytes that will never form a frame, up to the
+    /// next intact request if one is buffered. Over TCP a partial request of known length
+    /// keeps waiting. On Modbus TCP the same as [`Self::receive`].
     pub fn idle<H: Handler + ?Sized>(
         &mut self,
         buf: &[u8],
@@ -231,6 +237,9 @@ impl Server {
         }
         if rtu::intact(buf) && buf.len() <= rtu::MAX_ADU {
             return self.serve_rtu(buf, handler, out);
+        }
+        if self.framing == Framing::RtuOverTcp && rtu::request_len(buf) != rtu::Length::Unknown {
+            return Served::NeedMore;
         }
         // Not one frame: drop bytes up to the first intact request further on, if any
         // (a request heard right after part of another device's reply), else all of it.

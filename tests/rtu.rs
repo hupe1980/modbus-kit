@@ -189,3 +189,55 @@ fn timing_at_9600_and_38400() {
     assert_eq!(Timing::for_baud(38_400).t3_5, Duration::from_micros(1750));
     assert_eq!(Timing::for_baud(38_400).turnaround, Duration::from_millis(100));
 }
+
+/// MK-2 (ems): a byte count that contradicts the request is noise at once, so a genuine
+/// reply right behind it is still found, however the bytes are split across reads.
+#[test]
+fn a_contradicting_byte_count_is_noise_and_the_real_reply_behind_it_is_found() {
+    let request = Request::read_holding_registers(0x6b, 3).unwrap();
+    let mut client = waiting(0x11, &request);
+    assert_eq!(client.receive(&[0x11, 3, 250]), Received::Discarded { why: Discard::Noise, consumed: 1 });
+
+    let mut bytes = vec![0x11, 3, 250];
+    bytes.extend(frame(0x11, &[3, 6, 0, 1, 0, 2, 0, 3]));
+    for split in 0..=bytes.len() {
+        let mut client = waiting(0x11, &request);
+        let mut buf = Vec::new();
+        let mut reply = None;
+        for chunk in [&bytes[..split], &bytes[split..]] {
+            buf.extend_from_slice(chunk);
+            loop {
+                match client.receive(&buf) {
+                    Received::NeedMore => break,
+                    Received::Discarded { consumed, .. } => drop(buf.drain(..consumed)),
+                    Received::Reply { reply: r, .. } => {
+                        let response = r.result().unwrap();
+                        reply = Some(response.registers().unwrap().iter().collect::<Vec<_>>());
+                        break;
+                    }
+                    other => panic!("split {split}: {other:?}"),
+                }
+            }
+        }
+        assert_eq!(reply, Some(vec![1, 2, 3]), "split {split}");
+    }
+}
+
+#[test]
+fn a_bit_reply_must_carry_the_packed_byte_count() {
+    let mut client = waiting(1, &Request::read_coils(0, 10).unwrap());
+    assert_eq!(client.receive(&[1, 1, 3]), Received::Discarded { why: Discard::Noise, consumed: 1 });
+    assert_eq!(client.receive(&[1, 1, 2]), Received::NeedMore);
+    let whole = frame(1, &[1, 3, 0xFF, 0x03, 0x00]);
+    assert!(matches!(client.receive(&whole), Received::Discarded { .. }), "never data, CRC or not");
+}
+
+#[test]
+fn function_23_is_sized_by_its_read_count() {
+    let request = Request::read_write_multiple_registers(0, 2, 10, &[7, 8, 9]).unwrap();
+    let mut client = waiting(1, &request);
+    assert_eq!(client.receive(&[1, 0x17, 6]), Received::Discarded { why: Discard::Noise, consumed: 1 });
+    let reply = frame(1, &[0x17, 4, 0, 1, 0, 2]);
+    let Received::Reply { reply, .. } = client.receive(&reply) else { panic!() };
+    assert_eq!(reply.result().unwrap().registers().unwrap(), [1, 2]);
+}

@@ -8,7 +8,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::MAX_ADU;
-use crate::server::{Handler, Served, Server};
+use crate::server::{Handler, NoReply, Served, Server};
 
 /// Connections served at once; a further one is closed at once.
 const MAX_CONNECTIONS: usize = 32;
@@ -135,13 +135,15 @@ fn connection<H: Handler>(
                     Ok(0) => return Ok(()),
                     Ok(n) => have += n,
                     Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
-                        if last.elapsed() >= idle {
-                            return Ok(());
-                        }
                         quiet = have > 0;
                     }
                     Err(e) if e.kind() == ErrorKind::Interrupted => {}
                     Err(e) => return Err(e),
+                }
+                // Checked after every read: a peer trickling bytes that never form a
+                // request must not hold its slot.
+                if last.elapsed() >= idle {
+                    return Ok(());
                 }
                 continue;
             }
@@ -150,7 +152,14 @@ fn connection<H: Handler>(
                 last = Instant::now();
                 consumed
             }
-            Served::NoReply { consumed, .. } => consumed,
+            Served::NoReply { consumed, why } => {
+                // A request without an answer (a broadcast, another unit) is activity too;
+                // bytes that never form a frame are not.
+                if !matches!(why, NoReply::Noise | NoReply::Crc) {
+                    last = Instant::now();
+                }
+                consumed
+            }
             Served::Broken { .. } => return Ok(()),
         };
         let consumed = consumed.min(have);

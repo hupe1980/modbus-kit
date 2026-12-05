@@ -56,7 +56,12 @@ pub enum Error {
     /// The device answered with an exception.
     Exception(Exception),
     /// No answer within the timeout. The request is abandoned; a late answer is discarded.
-    Timeout,
+    Timeout {
+        /// Why bytes that did arrive meanwhile were not the answer; `None` if none came.
+        /// A CRC mismatch or noise points at the baud rate, parity or wiring, not at a
+        /// silent device.
+        discarded: Option<Discard>,
+    },
     /// The request breaks the specification; nothing was sent.
     Invalid(InvalidRequest),
     /// The answer breaks the protocol.
@@ -74,12 +79,12 @@ impl Error {
         }
     }
 
-    /// Whether asking again may succeed: a timeout, or a busy, acknowledge or gateway
+    /// Whether asking again may succeed: a timeout, or a busy or gateway
     /// exception. Nothing is retried for you.
     pub const fn is_retryable(&self) -> bool {
         match self {
             Self::Exception(e) => e.is_retryable(),
-            Self::Timeout => true,
+            Self::Timeout { .. } => true,
             _ => false,
         }
     }
@@ -94,7 +99,10 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Exception(e) => write!(f, "device answered {e}"),
-            Self::Timeout => f.write_str("no answer within the timeout"),
+            Self::Timeout { discarded: None } => f.write_str("no answer within the timeout"),
+            Self::Timeout { discarded: Some(why) } => {
+                write!(f, "no answer within the timeout; bytes received were discarded: {why}")
+            }
             Self::Invalid(e) => e.fmt(f),
             Self::Protocol(e) => e.fmt(f),
             Self::Io(e) => e.fmt(f),
@@ -109,7 +117,7 @@ impl std::error::Error for Error {
             Self::Invalid(e) => Some(e),
             Self::Protocol(e) => Some(e),
             Self::Io(e) => Some(e),
-            Self::Timeout => None,
+            Self::Timeout { .. } => None,
         }
     }
 }
@@ -372,6 +380,27 @@ impl<'c, L: Link> UnitScope<'c, L> {
     }
 }
 
+/// Which way traced bytes went: see `with_trace` on [`TcpClient`] and [`RtuClient`].
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Direction {
+    /// A request frame, as written.
+    Sent,
+    /// Bytes as read, before framing: noise and late replies included.
+    Received,
+}
+
+impl fmt::Display for Direction {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Sent => "tx",
+            Self::Received => "rx",
+        })
+    }
+}
+
+/// A function that sees every byte sent and received; a closure that captures nothing.
+pub type Trace = fn(Direction, &[u8]);
+
 /// What one read from the connection or port gave.
 pub(crate) enum Recv {
     Bytes(usize),
@@ -478,18 +507,19 @@ pub(crate) struct Engine {
     have: usize,
     pending: usize,
     pub(crate) timeout: Duration,
+    pub(crate) trace: Option<Trace>,
     line: Option<Line>,
 }
 
 impl Engine {
     pub(crate) const fn tcp(timeout: Duration) -> Self {
-        Self { client: Client::tcp(), buf: [0; BUF], have: 0, pending: 0, timeout, line: None }
+        Self { client: Client::tcp(), buf: [0; BUF], have: 0, pending: 0, timeout, trace: None, line: None }
     }
 
     pub(crate) fn rtu(client: Client, timing: Timing, timeout: Duration) -> Self {
         let gap = timing.t3_5.max(Duration::from_millis(20));
         let line = Line { timing, gap, last_rx: None, quiet_until: None, dirty: true };
-        Self { client, buf: [0; BUF], have: 0, pending: 0, timeout, line: Some(line) }
+        Self { client, buf: [0; BUF], have: 0, pending: 0, timeout, trace: None, line: Some(line) }
     }
 
     pub(crate) fn set_turnaround(&mut self, turnaround: Duration) {
@@ -521,7 +551,7 @@ impl Engine {
     /// Serial: wait out the turnaround after a broadcast, drain a failed exchange's late
     /// bytes, and keep 3.5 characters of silence before sending.
     fn settle<T: Transport>(&mut self, io: &mut T) -> Result<(), Error> {
-        let timeout = self.timeout;
+        let (timeout, trace) = (self.timeout, self.trace);
         let Some(line) = &mut self.line else { return Ok(()) };
         self.have = 0;
         if let Some(until) = line.quiet_until.take() {
@@ -534,7 +564,12 @@ impl Engine {
             let mut scratch = [0; 64];
             loop {
                 match io.recv(&mut scratch, cap)? {
-                    Recv::Bytes(_) => line.last_rx = Some(Instant::now()),
+                    Recv::Bytes(n) => {
+                        line.last_rx = Some(Instant::now());
+                        if let Some(trace) = trace {
+                            trace(Direction::Received, scratch.get(..n).unwrap_or_default());
+                        }
+                    }
                     Recv::Closed => return Err(Error::Io(io::ErrorKind::UnexpectedEof.into())),
                     Recv::Silence if line.last_rx.is_none_or(|t| t.elapsed() >= line.gap) => break,
                     Recv::Silence => {}
@@ -550,6 +585,36 @@ impl Engine {
             }
         }
         Ok(())
+    }
+
+    /// Read what the line delivers next; returns whether it has been quiet long enough
+    /// that the buffered bytes are all there is (RTU).
+    fn read_more<T: Transport>(&mut self, io: &mut T, deadline: Instant) -> Result<bool, Error> {
+        let free = self.buf.get_mut(self.have..).unwrap_or_default();
+        match io.recv(free, deadline) {
+            Ok(Recv::Bytes(n)) => {
+                if let Some(trace) = self.trace {
+                    trace(Direction::Received, self.buf.get(self.have..self.have + n).unwrap_or_default());
+                }
+                self.have += n;
+                if let Some(line) = &mut self.line {
+                    line.last_rx = Some(Instant::now());
+                }
+                Ok(false)
+            }
+            Ok(Recv::Silence) => Ok(self
+                .line
+                .as_ref()
+                .is_some_and(|line| self.have > 0 && line.last_rx.is_some_and(|t| t.elapsed() >= line.gap))),
+            Ok(Recv::Closed) => {
+                self.fail();
+                Err(Error::Io(io::Error::new(io::ErrorKind::UnexpectedEof, "connection closed")))
+            }
+            Err(e) => {
+                self.fail();
+                Err(Error::Io(e))
+            }
+        }
     }
 
     /// One request, one answer. The answer borrows the receive buffer until the next call.
@@ -571,7 +636,11 @@ impl Engine {
             crate::client::SendError::Invalid(e) => Error::Invalid(e),
             other => Error::Io(io::Error::other(other)),
         })?;
-        if let Err(e) = io.send(frame.get(..n).unwrap_or_default()) {
+        let frame = frame.get(..n).unwrap_or_default();
+        if let Some(trace) = self.trace {
+            trace(Direction::Sent, frame);
+        }
+        if let Err(e) = io.send(frame) {
             self.fail();
             return Err(Error::Io(e));
         }
@@ -583,6 +652,7 @@ impl Engine {
         }
         let deadline = Instant::now() + self.timeout;
         let mut quiet = false;
+        let mut discarded = None;
         let consumed = loop {
             let buf = self.buf.get(..self.have).unwrap_or_default();
             let received = if quiet { self.client.idle(buf) } else { self.client.receive(buf) };
@@ -601,7 +671,11 @@ impl Engine {
                         actual: unit.0,
                     }));
                 }
-                Received::Discarded { consumed, .. } => {
+                Received::Discarded { consumed, why } => {
+                    // Noise follows every bad frame byte by byte; keep the telling reason.
+                    if discarded.is_none() || !matches!(why, Discard::Noise | Discard::NotAwaiting) {
+                        discarded = Some(why);
+                    }
                     self.consume(consumed);
                     continue;
                 }
@@ -622,30 +696,9 @@ impl Engine {
             }
             if Instant::now() >= deadline {
                 self.fail();
-                return Err(Error::Timeout);
+                return Err(Error::Timeout { discarded });
             }
-            let free = self.buf.get_mut(self.have..).unwrap_or_default();
-            match io.recv(free, deadline) {
-                Ok(Recv::Bytes(n)) => {
-                    self.have += n;
-                    if let Some(line) = &mut self.line {
-                        line.last_rx = Some(Instant::now());
-                    }
-                }
-                Ok(Recv::Silence) => {
-                    if let Some(line) = &self.line {
-                        quiet = self.have > 0 && line.last_rx.is_some_and(|t| t.elapsed() >= line.gap);
-                    }
-                }
-                Ok(Recv::Closed) => {
-                    self.fail();
-                    return Err(Error::Io(io::Error::new(io::ErrorKind::UnexpectedEof, "connection closed")));
-                }
-                Err(e) => {
-                    self.fail();
-                    return Err(Error::Io(e));
-                }
-            }
+            quiet = self.read_more(io, deadline)?;
         };
         self.pending = consumed;
         let pdu = match self.line {

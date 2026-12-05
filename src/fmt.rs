@@ -19,21 +19,37 @@ pub struct Escaped<'a>(pub &'a [u8]);
 
 impl fmt::Display for Escaped<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        for &b in self.0 {
-            match b {
-                b'\\' => f.write_str("\\\\")?,
-                0x20..=0x7e => fmt::Write::write_char(f, char::from(b))?,
-                _ => write!(f, "\\x{b:02x}")?,
-            }
-        }
-        Ok(())
+        escape(f, self.0.iter().copied(), false)
     }
 }
 
 impl fmt::Debug for Escaped<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "\"{self}\"")
+        escape(f, self.0.iter().copied(), true)
     }
+}
+
+/// Write `bytes` escaped; `quoted` wraps them in quotes and escapes `"` too (`Debug`).
+pub(crate) fn escape(
+    f: &mut fmt::Formatter<'_>,
+    bytes: impl Iterator<Item = u8>,
+    quoted: bool,
+) -> fmt::Result {
+    if quoted {
+        f.write_str("\"")?;
+    }
+    for b in bytes {
+        match b {
+            b'\\' => f.write_str("\\\\")?,
+            b'"' if quoted => f.write_str("\\\"")?,
+            0x20..=0x7e => fmt::Write::write_char(f, char::from(b))?,
+            _ => write!(f, "\\x{b:02x}")?,
+        }
+    }
+    if quoted {
+        f.write_str("\"")?;
+    }
+    Ok(())
 }
 
 /// Bytes as space-separated hex, the way frames appear in a protocol analyser.

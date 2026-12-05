@@ -22,8 +22,6 @@
 
 use core::fmt;
 
-use crate::fmt::Escaped;
-
 /// How a device orders the bytes of a value wider than one register. See the
 /// [module documentation](self).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
@@ -147,8 +145,9 @@ impl WordOrder {
 }
 
 /// Text packed two characters per register, high byte first, as SunSpec and most register
-/// maps store it. Trailing NUL and space padding is trimmed; `Display` escapes anything
-/// outside printable ASCII, so a device cannot inject control characters into your logs.
+/// maps store it. The text ends at the first NUL, and trailing spaces are trimmed;
+/// `Display` escapes anything outside printable ASCII, so a device cannot inject control
+/// characters into your logs.
 ///
 /// ```
 /// use modbus_kit::words::text;
@@ -157,10 +156,11 @@ impl WordOrder {
 /// assert_eq!(text(&regs), "ACME");
 /// assert_eq!(text(&regs).to_string(), "ACME");
 /// assert_eq!(text(&[0x411b, 0x5b32]).to_string(), r"A\x1b[2");
+/// assert_eq!(text(&[0x4142, 0x0058, 0x5858]), "AB"); // stale bytes after the NUL
 /// ```
 pub fn text(regs: &[u16]) -> Text<'_> {
-    let mut len = regs.len() * 2;
-    while len > 0 && matches!(byte(regs, len - 1), 0 | b' ') {
+    let mut len = (0..regs.len() * 2).find(|&i| byte(regs, i) == 0).unwrap_or(regs.len() * 2);
+    while len > 0 && byte(regs, len - 1) == b' ' {
         len -= 1;
     }
     Text { regs, len }
@@ -207,16 +207,13 @@ impl Text<'_> {
 
 impl fmt::Display for Text<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        for b in self.bytes() {
-            fmt::Display::fmt(&Escaped(&[b]), f)?;
-        }
-        Ok(())
+        crate::fmt::escape(f, self.bytes(), false)
     }
 }
 
 impl fmt::Debug for Text<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "\"{self}\"")
+        crate::fmt::escape(f, self.bytes(), true)
     }
 }
 

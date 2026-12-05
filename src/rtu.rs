@@ -8,7 +8,8 @@
 //! a PC behind a USB adapter cannot see silence that short, so this crate finds frames by
 //! their content instead: the function code and byte count give the length, the CRC
 //! confirms it. Silence is still used where content cannot tell: a custom function code,
-//! and a partial frame that never completes ([`crate::client::Client::idle`]).
+//! and, on a serial line, a partial frame that never completes
+//! ([`crate::client::Client::idle`]).
 //!
 //! The same framing runs over TCP as "RTU over TCP" (serial gateways in transparent mode).
 //!

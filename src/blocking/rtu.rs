@@ -66,6 +66,14 @@ impl<P: Read + Write> RtuClient<P> {
         self
     }
 
+    /// Show every byte sent and received, for debugging a device or a line:
+    /// `.with_trace(|dir, bytes| eprintln!("{dir} {}", modbus_kit::hex(bytes)))`.
+    #[must_use]
+    pub fn with_trace(mut self, trace: super::Trace) -> Self {
+        self.engine.trace = Some(trace);
+        self
+    }
+
     /// How long devices get to act on a broadcast (default 100 ms).
     #[must_use]
     pub fn with_turnaround(mut self, delay: Duration) -> Self {

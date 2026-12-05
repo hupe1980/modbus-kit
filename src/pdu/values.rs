@@ -98,6 +98,13 @@ impl<'a, const N: usize> From<&'a [u16; N]> for Words<'a> {
     }
 }
 
+#[cfg(feature = "std")]
+impl<'a> From<&'a std::vec::Vec<u16>> for Words<'a> {
+    fn from(values: &'a std::vec::Vec<u16>) -> Self {
+        Self(WordsRepr::Native(values))
+    }
+}
+
 impl PartialEq for Words<'_> {
     fn eq(&self, other: &Self) -> bool {
         self.len() == other.len() && self.iter().eq(other.iter())
@@ -241,7 +248,13 @@ impl<'a> Bits<'a> {
 
     pub(crate) fn write_packed(&self, w: &mut super::Writer<'_>) -> Result<(), super::EncodeError> {
         match self.0 {
-            BitsRepr::Wire { bytes, .. } => w.bytes(bytes),
+            // The unused high bits of the last byte go out as zero ([AP §6.1]).
+            BitsRepr::Wire { bytes, len } => {
+                let Some((&last, whole)) = bytes.split_last() else { return Ok(()) };
+                let used = len % 8;
+                w.bytes(whole)?;
+                w.u8(if used == 0 { last } else { last & ((1 << used) - 1) })
+            }
             BitsRepr::Native(values) => {
                 for chunk in values.chunks(8) {
                     let mut byte = 0u8;
@@ -266,6 +279,13 @@ impl<'a> From<&'a [bool]> for Bits<'a> {
 
 impl<'a, const N: usize> From<&'a [bool; N]> for Bits<'a> {
     fn from(values: &'a [bool; N]) -> Self {
+        Self(BitsRepr::Native(values))
+    }
+}
+
+#[cfg(feature = "std")]
+impl<'a> From<&'a std::vec::Vec<bool>> for Bits<'a> {
+    fn from(values: &'a std::vec::Vec<bool>) -> Self {
         Self(BitsRepr::Native(values))
     }
 }
@@ -441,6 +461,14 @@ impl Deref for Registers {
     }
 }
 
+impl<'a> IntoIterator for &'a Registers {
+    type Item = &'a u16;
+    type IntoIter = core::slice::Iter<'a, u16>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.as_slice().iter()
+    }
+}
+
 impl AsRef<[u16]> for Registers {
     fn as_ref(&self) -> &[u16] {
         self.as_slice()
@@ -494,6 +522,14 @@ impl Deref for Coils {
     type Target = [bool];
     fn deref(&self) -> &[bool] {
         self.as_slice()
+    }
+}
+
+impl<'a> IntoIterator for &'a Coils {
+    type Item = &'a bool;
+    type IntoIter = core::slice::Iter<'a, bool>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.as_slice().iter()
     }
 }
 

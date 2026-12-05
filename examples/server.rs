@@ -12,8 +12,11 @@ use modbus_kit::TcpServer;
 use modbus_kit::server::Memory;
 
 fn main() -> std::io::Result<()> {
-    let device =
-        Memory::<100, 100, 100, 100>::new().with_device_identification("modbus-kit", "simulator", "0.1");
+    let device = Memory::<100, 100, 100, 100>::new().with_device_identification(
+        "modbus-kit",
+        "simulator",
+        env!("CARGO_PKG_VERSION"),
+    );
     let device = Arc::new(Mutex::new(device));
     device.lock().unwrap().holding_registers_mut()[..4].copy_from_slice(&[1, 2, 3, 4]);
 

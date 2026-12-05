@@ -241,8 +241,19 @@ impl Expect {
         }
     }
 
+    /// The byte count a read reply must carry, or `None` if the reply has no byte count.
+    const fn byte_count(self) -> Option<usize> {
+        match self {
+            Self::Bits { count, .. } => Some(packed_len(count as usize)),
+            Self::Registers { count, .. } => Some(2 * count as usize),
+            _ => None,
+        }
+    }
+
     /// For RTU framing: the reply's total PDU length once enough of it is known.
-    /// `Ok(None)` = need more bytes; `Err` = this cannot be the reply.
+    /// `Ok(None)` = need more bytes; `Err` = this cannot be the reply, including a byte
+    /// count that contradicts the request (refused at once, so a real reply right behind it
+    /// is not swallowed while waiting for bytes that never come).
     pub(crate) fn pdu_len(self, pdu: &[u8]) -> Result<Option<usize>, ()> {
         let Some(&function) = pdu.first() else {
             return Ok(None);
@@ -254,7 +265,11 @@ impl Expect {
             return Err(());
         }
         match self {
-            Self::Bits { .. } | Self::Registers { .. } => Ok(pdu.get(1).map(|&n| 2 + usize::from(n))),
+            Self::Bits { .. } | Self::Registers { .. } => match pdu.get(1) {
+                None => Ok(None),
+                Some(&n) if Some(usize::from(n)) == self.byte_count() => Ok(Some(2 + usize::from(n))),
+                Some(_) => Err(()),
+            },
             Self::Echo { .. } => Ok(Some(5)),
             Self::Mask { .. } => Ok(Some(7)),
             Self::DeviceId { .. } => {

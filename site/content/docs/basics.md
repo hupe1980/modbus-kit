@@ -86,7 +86,7 @@ an exception code:
 | 02 | illegal data address | the address, or address + count, is not in its map |
 | 03 | illegal data value | a count or value is out of range |
 | 04 | server device failure | the device failed while handling the request |
-| 05 | acknowledge | accepted, still working: ask again later |
+| 05 | acknowledge | accepted, still working: do not send it again |
 | 06 | server device busy | busy: ask again later |
 | 0A | gateway path unavailable | the gateway has no route to that unit |
 | 0B | gateway target device failed to respond | the device behind the gateway did not answer |

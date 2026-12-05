@@ -1,15 +1,15 @@
 [package]
 name = "modbus-kit"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.85"
-description = "Modbus TCP, RTU and RTU over TCP for clients and servers: sans-I/O, no_std, no allocation, no dependencies"
+description = "Modbus TCP, RTU (RS-485) and RTU over TCP clients and servers: sans-I/O, no_std, no allocation, no dependencies"
 documentation = "https://docs.rs/modbus-kit"
 homepage = "https://hupe1980.github.io/modbus-kit/"
 repository = "https://github.com/hupe1980/modbus-kit"
 readme = "README.md"
 license = "MIT OR Apache-2.0"
-keywords = ["modbus", "modbus-tcp", "modbus-rtu", "sans-io", "no-std"]
+keywords = ["modbus", "modbus-tcp", "modbus-rtu", "rs485", "no-std"]
 categories = ["embedded", "encoding", "network-programming", "no-std", "parser-implementations"]
 include = ["/src", "/examples", "/site/content/docs", "/site/includes", "/README.md", "/CHANGELOG.md", "/LICENSE-MIT", "/LICENSE-APACHE"]
 
@@ -39,6 +39,10 @@ required-features = ["std"]
 
 [[example]]
 name = "rtu"
+required-features = ["std"]
+
+[[example]]
+name = "gateway"
 required-features = ["std"]
 
 [[example]]

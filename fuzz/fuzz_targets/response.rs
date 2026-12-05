@@ -1,5 +1,6 @@
 //! Response decoding against a request built from the first bytes: never panics; a decoded
-//! response re-encodes to its bytes.
+//! response re-encodes to bytes that decode to the same response (unused coil bits go out
+//! as zero, so the bytes may differ).
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
@@ -12,6 +13,7 @@ fuzz_target!(|data: &[u8]| {
     if let Ok(Ok(response)) = Response::decode(pdu, &request) {
         let mut out = [0; 253];
         let n = response.encode(&mut out).expect("a decoded response encodes");
-        assert_eq!(&out[..n], pdu);
+        assert_eq!(Response::decode(&out[..n], &request), Ok(Ok(response)));
+        assert_eq!(n, pdu.len());
     }
 });

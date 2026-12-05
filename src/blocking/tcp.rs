@@ -71,6 +71,14 @@ impl TcpClient {
         self
     }
 
+    /// Show every byte sent and received, for debugging a device or a line:
+    /// `.with_trace(|dir, bytes| eprintln!("{dir} {}", modbus_kit::hex(bytes)))`.
+    #[must_use]
+    pub fn with_trace(mut self, trace: super::Trace) -> Self {
+        self.engine.trace = Some(trace);
+        self
+    }
+
     /// Close the connection and open it again.
     pub fn reconnect(&mut self) -> io::Result<()> {
         self.stream = open(&self.addrs)?;

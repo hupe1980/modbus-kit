@@ -1,8 +1,8 @@
 # modbus-kit
 
-**Modbus TCP, RTU and RTU over TCP for Rust, client and server: a sans-I/O, `no_std`,
-allocation-free core with no dependencies, and a blocking client and server that take five
-lines.**
+**Modbus TCP, RTU (RS-485) and RTU over TCP for Rust, client and server: a sans-I/O,
+`no_std`, allocation-free core with no dependencies, and a blocking client and server that
+take five lines.**
 
 [![CI](https://github.com/hupe1980/modbus-kit/actions/workflows/ci.yml/badge.svg)](https://github.com/hupe1980/modbus-kit/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](#license)
@@ -45,11 +45,11 @@ assert_eq!(err.to_string(), "read holding registers (0x03): count 126 exceeds th
 | **Framings** | Modbus TCP (MBAP), RTU on a serial line, RTU over TCP (serial gateways) |
 | **Functions** | 01–06, 15, 16, 22 (mask write), 23 (read/write), 43/14 (device identification); any other code raw |
 | **Client** (sans-I/O) | strict matching: on TCP the transaction id *and* the unit must match; a late reply after a timeout is reported as stale, never taken for the next answer |
-| **RTU** | frames found by content (function, byte count, CRC), not by timing a PC cannot see; noise and a leading `0x00` skipped; broadcast writes await nothing; t3.5 and turnaround kept |
+| **RTU** (RS-485) | frames found by content (function, byte count, CRC), not by timing a PC cannot see; noise, a leading `0x00` and contradicting headers skipped; broadcast writes await nothing; t3.5 and turnaround kept |
 | **Server** (sans-I/O) | a `Handler` trait with defaults, a ready-made `Memory` store; checks in the specification's order (01 → 03 → 02) before your code runs; silent on broadcast, other units and bad CRC |
-| **Blocking I/O** (`std`, no dependency) | `TcpClient` with timeout and reconnect, `RtuClient` over any `Read + Write` port, `.unit(n)` per call, `.broadcast()` with writes only; `TcpServer` for simulators and tests |
+| **Blocking I/O** (`std`, no dependency) | `TcpClient` with reconnect, `RtuClient` over any `Read + Write` port; `.unit(n)`, `.broadcast()`, `with_trace`; timeouts that say what was discarded; `TcpServer` for simulators |
 | **Values** | `WordOrder` (ABCD, CDAB, BADC, DCBA) for 32/64-bit integers and floats, text from registers with control characters escaped |
-| **Firmware** | the core builds for Cortex-M and RISC-V without allocator; its release build has no panic path, checked in CI |
+| **Firmware** | the core builds for Cortex-M and RISC-V without allocator (embassy or bare metal); its release build has no panic path, checked in CI |
 
 ## RTU
 
@@ -64,7 +64,8 @@ bus.broadcast().write_single_coil(0, true)?; // every device, no reply
 # Ok::<(), modbus_kit::Error>(())
 ```
 
-A serial gateway in transparent mode: `RtuClient::over_tcp("192.168.1.20:4001")?`.
+A serial gateway in transparent mode: `RtuClient::over_tcp("192.168.1.20:4001")?`. To
+build a Modbus TCP to RTU gateway yourself, see `examples/gateway.rs`.
 
 ## A device or simulator
 
@@ -145,6 +146,7 @@ foreign reply is never taken for the answer; device text is escaped before displ
 cargo run --example server &    # a simulator on 127.0.0.1:5020
 cargo run --example read        # read and write it (or: -- 192.168.1.50:502 1)
 cargo run --example rtu         # RTU over TCP against a built-in device
+cargo run --example gateway     # a Modbus TCP to RTU gateway
 cargo run --example tokio       # the async recipe, with a timeout and a late reply
 ```
 

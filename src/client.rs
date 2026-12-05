@@ -133,8 +133,9 @@ impl Client {
 
     /// The line has been quiet for at least 3.5 characters (RTU): whatever is buffered is
     /// all there is. Completes a reply to a custom function (whose length only silence
-    /// tells) and clears a partial frame that will never complete. On TCP the same as
-    /// [`Self::receive`].
+    /// tells) and, on a serial line, clears a partial frame that will never complete. Over
+    /// TCP a pause is the network, so a partial frame of known length keeps waiting. On
+    /// Modbus TCP the same as [`Self::receive`].
     pub fn idle<'b>(&mut self, buf: &'b [u8]) -> Received<'b> {
         let received = self.receive(buf);
         if self.framing == Framing::Tcp || !matches!(received, Received::NeedMore) || buf.is_empty() {
@@ -144,6 +145,11 @@ impl Client {
         let Some(waiting) = self.waiting else {
             return Received::Discarded { why: Discard::NotAwaiting, consumed };
         };
+        // Over TCP a pause is the network, not the end of a frame: only a reply whose
+        // length nothing announces (a custom function) is completed by silence.
+        if self.framing == Framing::RtuOverTcp && !matches!(waiting.expect, Expect::Custom { .. }) {
+            return received;
+        }
         let Some((unit, pdu)) = rtu::parts(buf).filter(|_| rtu::intact(buf)) else {
             return Received::Discarded { why: Discard::Noise, consumed };
         };

@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use modbus_kit::client::Discard;
 use modbus_kit::pdu::ReadDeviceIdCode;
 use modbus_kit::server::{Memory, Server};
 use modbus_kit::{Error, Exception, Request, Response, RtuClient, TcpClient, TcpServer};
@@ -60,7 +61,7 @@ fn a_silent_peer_times_out_on_time() {
     })]);
     let mut client = TcpClient::connect(addr, 1).unwrap().with_timeout(Duration::from_millis(200));
     let started = Instant::now();
-    assert!(matches!(client.read_holding_registers(0, 1), Err(Error::Timeout)));
+    assert!(matches!(client.read_holding_registers(0, 1), Err(Error::Timeout { discarded: None })));
     let took = started.elapsed();
     assert!(took >= Duration::from_millis(200) && took < Duration::from_millis(400), "{took:?}");
 }
@@ -101,7 +102,7 @@ fn each_call_names_its_unit() {
     let mut client = TcpClient::connect(addr, 1).unwrap().with_timeout(Duration::from_millis(150));
     client.unit(2).write_single_register(0, 9).unwrap();
     assert_eq!(client.read_holding_registers(0, 1).unwrap()[..], [9], "one store behind both units");
-    assert!(matches!(client.unit(3).read_holding_registers(0, 1), Err(Error::Timeout)));
+    assert!(matches!(client.unit(3).read_holding_registers(0, 1), Err(Error::Timeout { .. })));
     assert_eq!(
         client.unit(2).read_holding_registers(0, 1).unwrap()[..],
         [9],
@@ -195,7 +196,7 @@ fn rtu_a_never_silent_port_returns_within_the_timeout() {
     }
     let mut bus = RtuClient::new(Chatty, 115_200).with_timeout(Duration::from_millis(100));
     let started = Instant::now();
-    assert!(matches!(bus.unit(1).read_coils(0, 1), Err(Error::Timeout)));
+    assert!(matches!(bus.unit(1).read_coils(0, 1), Err(Error::Timeout { .. })));
     assert!(started.elapsed() < Duration::from_millis(350), "{:?}", started.elapsed());
 }
 
@@ -246,11 +247,49 @@ impl Write for LateDevice {
 fn rtu_a_late_reply_is_drained_before_the_next_request() {
     let port = LateDevice { writes: 0, queue: std::collections::VecDeque::default() };
     let mut bus = RtuClient::new(port, 115_200).with_timeout(Duration::from_millis(100));
-    assert!(matches!(bus.unit(17).read_holding_registers(0, 1), Err(Error::Timeout)));
+    assert!(matches!(bus.unit(17).read_holding_registers(0, 1), Err(Error::Timeout { .. })));
     thread::sleep(Duration::from_millis(80)); // the late reply is now on the line
     let regs = bus.unit(17).read_holding_registers(0, 1).unwrap();
     assert_eq!(regs[0], 0xBBBB, "its own reply, not the late 0xAAAA");
     assert!(bus.get_ref().queue.is_empty());
+}
+
+/// A serial port whose device answers every request with a corrupted CRC: a wrong baud
+/// rate or parity looks like this.
+struct GarbledDevice(Vec<u8>);
+
+impl Read for GarbledDevice {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.0.is_empty() {
+            thread::sleep(Duration::from_millis(5));
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
+        let n = self.0.len().min(buf.len());
+        buf[..n].copy_from_slice(&self.0[..n]);
+        self.0.drain(..n);
+        Ok(n)
+    }
+}
+
+impl Write for GarbledDevice {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let mut reply = LateDevice::reply(0x1234);
+        *reply.last_mut().unwrap() ^= 0xFF;
+        self.0.extend(reply);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn rtu_a_timeout_names_what_was_discarded() {
+    let mut bus = RtuClient::new(GarbledDevice(Vec::new()), 115_200).with_timeout(Duration::from_millis(60));
+    let err = bus.unit(17).read_holding_registers(0, 1).unwrap_err();
+    assert!(matches!(err, Error::Timeout { discarded: Some(Discard::Crc) }), "{err:?}");
+    assert!(err.to_string().contains("CRC"), "{err}");
+    assert!(err.is_retryable());
 }
 
 #[test]
@@ -360,4 +399,114 @@ fn rtu_over_tcp_reconnects_after_the_gateway_closes() {
     let mut bus = RtuClient::over_tcp(addr).unwrap().with_timeout(Duration::from_millis(300));
     assert!(bus.unit(17).read_holding_registers(0, 1).is_err(), "the first request is lost, not repeated");
     assert_eq!(bus.unit(17).read_holding_registers(0, 1).unwrap()[..], [42]);
+}
+
+#[test]
+fn a_trace_sees_every_frame_both_ways() {
+    static SEEN: Mutex<Vec<(modbus_kit::blocking::Direction, Vec<u8>)>> = Mutex::new(Vec::new());
+    let (addr, _) = spawn_server(Server::tcp(), Mem::new());
+    let mut client = TcpClient::connect(addr, 1)
+        .unwrap()
+        .with_trace(|dir, bytes| SEEN.lock().unwrap().push((dir, bytes.to_vec())));
+    client.read_holding_registers(0, 1).unwrap();
+    let seen = SEEN.lock().unwrap();
+    assert_eq!(seen[0], (modbus_kit::blocking::Direction::Sent, vec![0, 0, 0, 0, 0, 6, 1, 3, 0, 0, 0, 1]));
+    let received: Vec<u8> = seen[1..].iter().flat_map(|(_, b)| b.clone()).collect();
+    assert_eq!(received, [0, 0, 0, 0, 0, 5, 1, 3, 2, 0, 0]);
+    assert_eq!(seen[0].0.to_string(), "tx");
+}
+
+#[test]
+fn clients_and_server_move_between_threads() {
+    fn send<T: Send>() {}
+    send::<TcpClient>();
+    send::<RtuClient<std::fs::File>>();
+    send::<TcpServer>();
+    send::<Error>();
+}
+
+#[test]
+fn rtu_over_tcp_a_reply_split_by_a_network_pause_is_still_one_reply() {
+    let addr = scripted(vec![Box::new(|mut s: TcpStream| {
+        let _ = read_n(&mut s, 8);
+        let mut out = [0; modbus_kit::rtu::MAX_ADU];
+        let n = modbus_kit::rtu::encode(1.into(), &[0x03, 0x02, 0x00, 0x2A], &mut out).unwrap();
+        s.write_all(&out[..3]).unwrap();
+        thread::sleep(Duration::from_millis(80));
+        s.write_all(&out[3..n]).unwrap();
+        thread::sleep(Duration::from_millis(200));
+    })]);
+    let mut bus = RtuClient::over_tcp(addr).unwrap().with_timeout(Duration::from_millis(500));
+    assert_eq!(bus.unit(1).read_holding_registers(0, 1).unwrap()[0], 42);
+}
+
+#[test]
+fn rtu_over_tcp_server_waits_for_a_request_split_by_a_network_pause() {
+    let mut memory = Mem::new();
+    memory.holding_registers_mut()[0] = 42;
+    let device = Arc::new(Mutex::new(memory));
+    let server = TcpServer::bind("127.0.0.1:0").unwrap().with_server(Server::rtu_over_tcp(1).unwrap());
+    let addr = server.local_addr().unwrap();
+    let serving = Arc::clone(&device);
+    thread::spawn(move || server.serve(&serving));
+
+    let mut request = [0; modbus_kit::rtu::MAX_ADU];
+    let n = modbus_kit::rtu::encode(1.into(), &[0x03, 0, 0, 0, 1], &mut request).unwrap();
+    let mut s = TcpStream::connect(addr).unwrap();
+    s.write_all(&request[..4]).unwrap();
+    thread::sleep(Duration::from_millis(80));
+    s.write_all(&request[4..n]).unwrap();
+    assert_eq!(read_n(&mut s, 7)[3..5], [0, 42]);
+}
+
+#[test]
+fn a_connection_that_only_broadcasts_is_not_idle() {
+    let device = Arc::new(Mutex::new(Mem::new()));
+    let server = TcpServer::bind("127.0.0.1:0")
+        .unwrap()
+        .with_server(Server::rtu_over_tcp(1).unwrap())
+        .with_idle_timeout(Duration::from_millis(200));
+    let addr = server.local_addr().unwrap();
+    let serving = Arc::clone(&device);
+    thread::spawn(move || server.serve(&serving));
+
+    let mut bus = RtuClient::over_tcp(addr).unwrap().with_turnaround(Duration::from_millis(50));
+    for value in 1..=8 {
+        bus.broadcast().write_single_register(0, value).unwrap();
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(bus.unit(1).read_holding_registers(0, 1).unwrap()[0], 8, "every broadcast applied");
+}
+
+#[test]
+fn a_peer_trickling_bytes_that_never_form_a_request_loses_its_slot() {
+    let server = TcpServer::bind("127.0.0.1:0").unwrap().with_idle_timeout(Duration::from_millis(200));
+    let addr = server.local_addr().unwrap();
+    let device = Arc::new(Mutex::new(Mem::new()));
+    thread::spawn(move || server.serve(&device));
+
+    let mut s = TcpStream::connect(addr).unwrap();
+    s.write_all(&[0, 1, 0, 0, 0, 254, 1]).unwrap(); // a header announcing 253 bytes of PDU
+    let started = Instant::now();
+    let closed = loop {
+        if s.write_all(&[3]).is_err() || started.elapsed() > Duration::from_secs(2) {
+            break started.elapsed();
+        }
+        thread::sleep(Duration::from_millis(10));
+    };
+    assert!(closed < Duration::from_millis(800), "held for {closed:?}");
+}
+
+#[test]
+fn a_tcp_timeout_after_a_stale_reply_says_so() {
+    let addr = scripted(vec![Box::new(|mut s: TcpStream| {
+        let _ = read_n(&mut s, 12); // request 0: never answered in time
+        let _ = read_n(&mut s, 12); // request 1: only request 0's late answer comes
+        s.write_all(&[0, 0, 0, 0, 0, 5, 1, 3, 2, 0, 7]).unwrap();
+        thread::sleep(Duration::from_millis(300));
+    })]);
+    let mut client = TcpClient::connect(addr, 1).unwrap().with_timeout(Duration::from_millis(100));
+    assert!(matches!(client.read_holding_registers(0, 1), Err(Error::Timeout { discarded: None })));
+    let err = client.read_holding_registers(0, 1).unwrap_err();
+    assert!(matches!(err, Error::Timeout { discarded: Some(Discard::Stale { transaction: 0 }) }), "{err:?}");
 }

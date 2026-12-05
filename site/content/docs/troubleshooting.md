@@ -8,7 +8,25 @@ Most Modbus problems are configuration, not code. Work from the symptom.
 
 ## Every request times out
 
-`Error::Timeout`: the request went out and nothing valid came back.
+`Error::Timeout`: the request went out and nothing valid came back. Its message says
+whether anything arrived: `discarded: None` is a silent line; a `CRC mismatch` or `noise`
+means bytes came but not a valid frame, which points at the serial settings or wiring
+below, not at the device.
+
+{% <rust> %}
+```rust
+# use modbus_kit::{Error, client::Discard};
+# fn check(err: Error) {
+match err {
+    Error::Timeout { discarded: None } => println!("silence: unit, address or power"),
+    Error::Timeout { discarded: Some(Discard::Crc | Discard::Noise) } => {
+        println!("garbled: baud rate, parity or wiring")
+    }
+    other => println!("{other}"),
+}
+# }
+```
+{% </rust> %}
 
 - **Wrong unit.** On TCP, try 1, 255 and 0 (a device that answers under another unit is
   reported at once, see below); behind a gateway the unit must be the serial

@@ -40,7 +40,7 @@ fn tokio_modbus_113_silence_is_the_callers_timeout() {
     })]);
     let mut client = TcpClient::connect(addr, 1).unwrap();
     let started = Instant::now();
-    assert!(matches!(client.read_coils(0, 1), Err(Error::Timeout)), "a default timeout exists");
+    assert!(matches!(client.read_coils(0, 1), Err(Error::Timeout { .. })), "a default timeout exists");
     assert!(started.elapsed() < Duration::from_secs(2));
 }
 

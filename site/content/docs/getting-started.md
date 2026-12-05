@@ -13,9 +13,9 @@ one off, that is why.
 
 ```toml
 [dependencies]
-modbus-kit = "0.1"
+modbus-kit = "0.2"
 # For a microcontroller (no std, no allocator):
-# modbus-kit = { version = "0.1", default-features = false }
+# modbus-kit = { version = "0.2", default-features = false }
 ```
 
 ## Read and write over TCP
@@ -35,8 +35,8 @@ Every call returns `Result<_, modbus_kit::Error>`:
 
 | Variant | Meaning | Retry? |
 |---|---|---|
-| `Exception(e)` | the device refused, e.g. `IllegalDataAddress` (02) for a register it does not have | only for busy, acknowledge and gateway exceptions |
-| `Timeout` | no answer within the timeout (1 s by default, `with_timeout` to change) | yes |
+| `Exception(e)` | the device refused, e.g. `IllegalDataAddress` (02) for a register it does not have | only for busy and gateway exceptions |
+| `Timeout { discarded }` | no answer within the timeout (1 s by default, `with_timeout` to change); `discarded` says why bytes that did arrive were not it | yes |
 | `Invalid(e)` | the request breaks the specification; nothing was sent | no |
 | `Protocol(e)` | the answer breaks the protocol | depends on the device |
 | `Io(e)` | the connection failed | yes: the client reconnects first |
@@ -58,6 +58,27 @@ When a device answers after the timeout, the late reply arrives while the client
 the next one. modbus-kit matches the transaction id **and** the unit, and discards a reply
 that belongs to an earlier request. The next call gets its own answer or a timeout,
 never someone else's values.
+
+## One client, several threads
+
+Many devices accept only one or two TCP connections, so share one client rather than
+opening one per task. Clients are `Send`; a mutex makes each call one exchange:
+
+{% <rust> %}
+```rust,no_run
+use std::sync::{Arc, Mutex};
+use std::thread;
+use modbus_kit::TcpClient;
+
+let meter = Arc::new(Mutex::new(TcpClient::connect("192.168.1.50:502", 1)?));
+let poller = Arc::clone(&meter);
+thread::spawn(move || {
+    let power = poller.lock().unwrap().read_input_registers(0, 2);
+});
+meter.lock().unwrap().write_single_register(10, 50)?;
+# Ok::<(), modbus_kit::Error>(())
+```
+{% </rust> %}
 
 ## Anything else
 

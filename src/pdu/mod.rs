@@ -96,7 +96,7 @@ impl FunctionCode {
             0x10 => "write multiple registers",
             0x16 => "mask write register",
             0x17 => "read/write multiple registers",
-            0x2B => "read device identification",
+            0x2B => "encapsulated interface",
             _ => return None,
         })
     }
@@ -218,15 +218,13 @@ impl Exception {
         }
     }
 
-    /// Whether asking again later may succeed: acknowledge, busy and the two gateway codes.
-    /// The crate never retries by itself.
+    /// Whether asking again later may succeed: busy and the two gateway codes. Not
+    /// acknowledge (05): the device accepted the request and is still carrying it out, so
+    /// sending a write again would run it twice. The crate never retries by itself.
     pub const fn is_retryable(self) -> bool {
         matches!(
             self,
-            Self::Acknowledge
-                | Self::ServerDeviceBusy
-                | Self::GatewayPathUnavailable
-                | Self::GatewayTargetDeviceFailedToRespond
+            Self::ServerDeviceBusy | Self::GatewayPathUnavailable | Self::GatewayTargetDeviceFailedToRespond
         )
     }
 

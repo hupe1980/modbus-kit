@@ -24,6 +24,7 @@ test:
     cargo test --locked -p modbus-kit --no-default-features --lib
     cargo +1.85 test --locked -p modbus-kit
     cargo run -q --locked --example rtu
+    cargo run -q --locked --example gateway
     cargo run -q --locked --example tokio
 
 lint:
@@ -68,7 +69,7 @@ oracles:
 
 # Fuzz each target (nightly + cargo-fuzz).
 fuzz seconds="60":
-    cd fuzz && for t in request response tcp_client rtu_client server_tcp server_rtu words; do cargo +nightly fuzz run "$t" -- -max_total_time={{seconds}} -timeout=20; done
+    cd fuzz && for t in request response tcp_client rtu_client server_tcp server_rtu words; do cargo +nightly fuzz run "$t" -- -max_total_time={{seconds}} -timeout=20 || exit 1; done
 
 site:
     zola --root site serve

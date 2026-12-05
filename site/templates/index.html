@@ -25,7 +25,7 @@
     <p class="eyebrow">Rust library · MIT or Apache-2.0</p>
     <h1>Modbus TCP and RTU for Rust</h1>
     <p class="lede">Talk to inverters, meters, PLCs and drives, or be the device. Client and server for
-      Modbus TCP, RTU and RTU over TCP, with every limit of the specification checked and every reply matched to its request.</p>
+      Modbus TCP, RTU on RS-485 and RTU over TCP, with every limit of the specification checked and every reply matched to its request.</p>
     <p class="install"><code>cargo add modbus-kit</code></p>
     <div class="cta">
       <a class="btn btn-primary" href="{{ get_url(path='@/docs/getting-started.md') }}">Get started</a>
@@ -58,7 +58,7 @@
     <div class="grid">
       <div class="card"><h3>Correct by construction</h3><p>126 registers is an error that names the limit, not a frame a device rejects with an exception code you have to look up.</p></div>
       <div class="card"><h3>Strict matching</h3><p>On TCP the transaction id and the unit must match. A reply that arrives after a timeout is discarded as stale, never handed to the next request.</p></div>
-      <div class="card"><h3>RTU that survives real lines</h3><p>Replies are found by unit, function, length and CRC, not by timing a PC cannot see. Noise and stray bytes are skipped.</p></div>
+      <div class="card"><h3>RTU that survives real lines</h3><p>Replies are found by unit, function, length and CRC, not by timing a PC cannot see. Noise and stray bytes are skipped, and a timeout says what was discarded.</p></div>
       <div class="card"><h3>Runs anywhere</h3><p>A sans-I/O core: blocking clients and a server for <code>std</code>, a forty-line tokio adapter, or a UART on a Cortex-M.</p></div>
       <div class="card"><h3>Tested against others</h3><p>Every example of the specification byte for byte, tokio-modbus as client and server, rmodbus, modbus-core and Wireshark's dissector. Fuzzed.</p></div>
       <div class="card"><h3>Honest about security</h3><p>Modbus has no authentication. The crate says so, never panics on hostile bytes, and escapes device text before it reaches your logs.</p></div>
