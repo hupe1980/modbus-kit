@@ -1,0 +1,20 @@
+[package]
+name = "modbus-kit"
+version = "0.0.1"
+edition = "2024"
+rust-version = "1.85"
+description = "Modbus for Rust, sans-I/O and no_std: starting with the RTU CRC-16"
+documentation = "https://docs.rs/modbus-kit"
+repository = "https://github.com/hupe1980/modbus-kit"
+readme = "README.md"
+license = "MIT OR Apache-2.0"
+keywords = ["modbus", "modbus-rtu", "modbus-tcp", "industrial", "no-std"]
+categories = ["embedded", "encoding", "network-programming", "no-std"]
+include = ["/src", "/README.md", "/CHANGELOG.md", "/LICENSE-MIT", "/LICENSE-APACHE"]
+
+# No dependencies, on purpose.
+[dependencies]
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
