@@ -1,0 +1,191 @@
+//! RTU framing in the client: content framing, resynchronisation, idle, broadcast.
+
+mod support;
+
+use core::time::Duration;
+
+use modbus_kit::client::{Client, Discard, Received};
+use modbus_kit::pdu::Problem;
+use modbus_kit::rtu::{self, Timing};
+use modbus_kit::{MAX_ADU, Request, UnitId};
+use support::{Rng, seeds};
+
+fn frame(unit: u8, pdu: &[u8]) -> Vec<u8> {
+    let mut out = [0; rtu::MAX_ADU];
+    let n = rtu::encode(UnitId(unit), pdu, &mut out).unwrap();
+    out[..n].to_vec()
+}
+
+fn waiting(unit: u8, request: &Request<'_>) -> Client {
+    let mut client = Client::rtu();
+    client.send(unit, request, &mut [0; MAX_ADU]).unwrap();
+    client
+}
+
+fn read() -> Request<'static> {
+    Request::read_holding_registers(0, 2).unwrap()
+}
+
+/// Feed `bytes` and collect what the client made of them, as a driver loop would.
+fn drive(client: &mut Client, bytes: &[u8]) -> Vec<String> {
+    let mut seen = Vec::new();
+    let mut rest = bytes;
+    loop {
+        let consumed = match client.receive(rest) {
+            Received::NeedMore => break,
+            Received::Reply { consumed, .. } => {
+                seen.push("reply".to_string());
+                consumed
+            }
+            Received::Invalid { error, consumed } => {
+                seen.push(format!("invalid {error}"));
+                consumed
+            }
+            Received::Discarded { consumed, .. } => consumed,
+            Received::Broken { .. } => unreachable!("RTU has no length field"),
+        };
+        rest = &rest[consumed..];
+    }
+    seen
+}
+
+#[test]
+fn a_reply_is_found_by_content() {
+    let mut client = waiting(17, &read());
+    let reply = frame(17, &[0x03, 0x04, 0, 1, 0, 2]);
+    for cut in 0..reply.len() {
+        assert_eq!(client.receive(&reply[..cut]), Received::NeedMore, "cut {cut}");
+    }
+    let Received::Reply { reply: r, consumed } = client.receive(&reply) else { panic!() };
+    assert_eq!((consumed, r.unit(), r.transaction()), (reply.len(), UnitId(17), None));
+}
+
+#[test]
+fn every_single_bit_flip_is_not_a_reply() {
+    let reply = frame(17, &[0x03, 0x04, 0, 1, 0, 2]);
+    for bit in 0..reply.len() * 8 {
+        let mut bad = reply.clone();
+        bad[bit / 8] ^= 1 << (bit % 8);
+        let mut client = waiting(17, &read());
+        assert_eq!(drive(&mut client, &bad), Vec::<String>::new(), "bit {bit}");
+    }
+}
+
+#[test]
+fn every_inserted_removed_or_truncated_byte_is_not_a_reply() {
+    let reply = frame(17, &[0x03, 0x04, 0, 1, 0, 2]);
+    for seed in seeds(200) {
+        let mut rng = Rng::new(seed);
+        for at in 0..reply.len() {
+            let mut inserted = reply.clone();
+            inserted.insert(at, rng.u16() as u8);
+            let mut client = waiting(17, &read());
+            let seen = drive(&mut client, &inserted);
+            // An inserted byte in front is noise the client skips, and one equal to the bytes
+            // after it only shifts the original frame; anywhere else the CRC fails.
+            let original_first = inserted.starts_with(&reply) || at == 0;
+            assert!(seen.is_empty() || (original_first && seen == ["reply"]), "insert at {at}: {seen:?}");
+        }
+    }
+    for at in 0..reply.len() {
+        let mut removed = reply.clone();
+        removed.remove(at);
+        let mut client = waiting(17, &read());
+        assert_eq!(drive(&mut client, &removed), Vec::<String>::new(), "remove {at}");
+    }
+}
+
+#[test]
+fn noise_and_a_leading_zero_are_skipped() {
+    let mut client = waiting(17, &read());
+    let mut bytes = vec![0x00, 0xFF, 0x11];
+    bytes.extend(frame(17, &[0x03, 0x04, 0, 1, 0, 2]));
+    assert_eq!(drive(&mut client, &bytes), ["reply"]);
+}
+
+#[test]
+fn an_exception_reply_is_five_bytes() {
+    let mut client = waiting(17, &read());
+    let reply = frame(17, &[0x83, 0x02]);
+    assert_eq!(reply.len(), 5);
+    let Received::Reply { reply: r, .. } = client.receive(&reply) else { panic!() };
+    assert_eq!(r.result(), Err(modbus_kit::Exception::IllegalDataAddress));
+}
+
+#[test]
+fn a_custom_function_completes_on_idle() {
+    let request = Request::custom(0x41, &[1, 2, 3]).unwrap();
+    let mut client = waiting(17, &request);
+    let reply = frame(17, &[0x41, 9, 8, 7, 6]);
+    assert_eq!(client.receive(&reply), Received::NeedMore);
+    let Received::Reply { reply: r, consumed } = client.idle(&reply) else { panic!() };
+    assert_eq!(consumed, reply.len());
+    assert!(matches!(r.result(), Ok(modbus_kit::Response::Custom { function: 0x41, data: [9, 8, 7, 6] })));
+}
+
+#[test]
+fn idle_clears_a_partial_frame() {
+    let mut client = waiting(17, &read());
+    let partial = &frame(17, &[0x03, 0x04, 0, 1, 0, 2])[..5];
+    assert_eq!(client.receive(partial), Received::NeedMore);
+    assert_eq!(client.idle(partial), Received::Discarded { why: Discard::Noise, consumed: 5 });
+    assert!(client.is_waiting());
+}
+
+#[test]
+fn a_broadcast_write_awaits_nothing_and_a_broadcast_read_is_refused() {
+    let mut client = Client::rtu();
+    let mut out = [0; MAX_ADU];
+    client.send(0, &Request::write_single_coil(1, true), &mut out).unwrap();
+    assert!(!client.is_waiting());
+    let err = client.send(0, &read(), &mut out).unwrap_err();
+    assert!(matches!(err, modbus_kit::client::SendError::Invalid(e) if e.problem == Problem::BroadcastRead));
+    assert_eq!(drive(&mut client, &frame(0, &[0x05, 0, 1, 0xFF, 0])), Vec::<String>::new());
+}
+
+#[test]
+fn reserved_addresses_are_refused() {
+    let mut client = Client::rtu();
+    for unit in 248..=255 {
+        let err = client.send(unit, &read(), &mut [0; MAX_ADU]).unwrap_err();
+        assert!(
+            matches!(err, modbus_kit::client::SendError::Invalid(e) if e.problem == Problem::ReservedUnit(unit))
+        );
+    }
+    assert!(Client::tcp().send(255, &read(), &mut [0; MAX_ADU]).is_ok(), "fine on TCP");
+}
+
+#[test]
+fn a_late_reply_is_not_taken_for_the_next_identical_request() {
+    let mut client = waiting(17, &read());
+    client.abandon();
+    let late = frame(17, &[0x03, 0x04, 0, 1, 0, 2]);
+    assert_eq!(
+        client.receive(&late),
+        Received::Discarded { why: Discard::NotAwaiting, consumed: late.len() }
+    );
+}
+
+#[test]
+fn a_reply_from_another_address_is_noise() {
+    let mut client = waiting(17, &read());
+    let other = frame(18, &[0x03, 0x04, 0, 1, 0, 2]);
+    assert_eq!(drive(&mut client, &other), Vec::<String>::new());
+    assert!(client.is_waiting());
+}
+
+#[test]
+fn rtu_over_tcp_frames_like_rtu() {
+    let mut client = Client::rtu_over_tcp();
+    let mut out = [0; MAX_ADU];
+    let n = client.send(1, &Request::read_holding_registers(0, 10).unwrap(), &mut out).unwrap();
+    assert_eq!(&out[..n], [0x01, 0x03, 0x00, 0x00, 0x00, 0x0A, 0xC5, 0xCD]);
+}
+
+#[test]
+fn timing_at_9600_and_38400() {
+    let t = Timing::for_baud(9600);
+    assert!(t.t3_5 > Duration::from_micros(4000) && t.t3_5 < Duration::from_micros(4020));
+    assert_eq!(Timing::for_baud(38_400).t3_5, Duration::from_micros(1750));
+    assert_eq!(Timing::for_baud(38_400).turnaround, Duration::from_millis(100));
+}

@@ -1,0 +1,90 @@
++++
+title = "Getting started"
+description = "Add modbus-kit, read and write a device over Modbus TCP, handle exceptions and timeouts."
+weight = 10
++++
+
+New to Modbus? [Modbus in ten minutes](@/docs/basics.md) covers the four tables, units
+and exceptions. The one thing to know before the first read: **addresses are 0-based on
+the wire**, so a manual's register `40001` is `read_holding_registers(0, …)`. If a read is
+one off, that is why.
+
+## Add the crate
+
+```toml
+[dependencies]
+modbus-kit = "0.1"
+# For a microcontroller (no std, no allocator):
+# modbus-kit = { version = "0.1", default-features = false }
+```
+
+## Read and write over TCP
+
+{{ <rust_file path="includes/snippet-tcp.md" /> }}
+
+`connect` takes an address and the default unit. Most devices directly on the network
+answer unit 1 or 255; a gateway passes the unit to the serial device with that address.
+`.unit(n)` sends one call to another unit over the same connection.
+
+Reads return `Registers` and `Coils`: fixed-size values that index and iterate like
+slices (`regs[0]`, `&regs[..]`, `for r in &regs`).
+
+## When something goes wrong
+
+Every call returns `Result<_, modbus_kit::Error>`:
+
+| Variant | Meaning | Retry? |
+|---|---|---|
+| `Exception(e)` | the device refused, e.g. `IllegalDataAddress` (02) for a register it does not have | only for busy, acknowledge and gateway exceptions |
+| `Timeout` | no answer within the timeout (1 s by default, `with_timeout` to change) | yes |
+| `Invalid(e)` | the request breaks the specification; nothing was sent | no |
+| `Protocol(e)` | the answer breaks the protocol | depends on the device |
+| `Io(e)` | the connection failed | yes: the client reconnects first |
+
+`error.is_retryable()` answers the last column; nothing is retried for you. Messages name
+what happened in words, with the code in hex:
+
+```text
+read holding registers (0x03): count 126 exceeds the maximum of 125
+device answered illegal data address (0x02)
+```
+
+A request that exceeds a limit of the specification never reaches the wire: 126
+registers, 1969 coils, an address range past 65535 are all errors before sending.
+
+## A late answer is never the next answer
+
+When a device answers after the timeout, the late reply arrives while the client waits for
+the next one. modbus-kit matches the transaction id **and** the unit, and discards a reply
+that belongs to an earlier request. The next call gets its own answer or a timeout,
+never someone else's values.
+
+## Anything else
+
+`call` sends any `Request`, including functions modbus-kit has no method for:
+
+{% <rust> %}
+```rust,no_run
+# let mut meter = modbus_kit::TcpClient::connect("127.0.0.1:502", 1)?;
+use modbus_kit::{Request, Response};
+
+let request = Request::custom(0x41, &[0x01, 0x02])?;
+if let Response::Custom { data, .. } = meter.call(&request)? {
+    println!("{data:02x?}");
+}
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+{% </rust> %}
+
+Device identification (function 43/14) reads vendor, product code and revision:
+
+{% <rust> %}
+```rust,no_run
+# let mut meter = modbus_kit::TcpClient::connect("127.0.0.1:502", 1)?;
+use modbus_kit::pdu::ReadDeviceIdCode;
+
+let info = meter.unit(1).read_device_identification(ReadDeviceIdCode::Basic)?;
+println!("{info}"); // "ACME PV-1 1.0", control characters escaped
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+{% </rust> %}

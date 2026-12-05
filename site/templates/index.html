@@ -1,0 +1,88 @@
+{% extends "base.html" %}
+
+{% block structured_data %}
+{{ super() }}
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "FAQPage",
+  "mainEntity": [
+    {%- for item in section.extra.faq %}
+    {
+      "@type": "Question",
+      "name": {{ item.q | json_encode | safe }},
+      "acceptedAnswer": { "@type": "Answer", "text": {{ item.a | json_encode | safe }} }
+    }{% if not loop.last %},{% endif %}
+    {%- endfor %}
+  ]
+}
+</script>
+{% endblock %}
+
+{% block content %}
+<div class="wrap">
+  <section class="hero">
+    <p class="eyebrow">Rust library · MIT or Apache-2.0</p>
+    <h1>Modbus TCP and RTU for Rust</h1>
+    <p class="lede">Talk to inverters, meters, PLCs and drives, or be the device. Client and server for
+      Modbus TCP, RTU and RTU over TCP, with every limit of the specification checked and every reply matched to its request.</p>
+    <p class="install"><code>cargo add modbus-kit</code></p>
+    <div class="cta">
+      <a class="btn btn-primary" href="{{ get_url(path='@/docs/getting-started.md') }}">Get started</a>
+      <a class="btn" href="{{ get_url(path='@/docs/basics.md') }}">Modbus in ten minutes</a>
+      <a class="btn" href="{{ config.extra.docs_rs }}">API reference</a>
+    </div>
+    <ul class="facts" aria-label="At a glance">
+      <li><strong>0</strong> dependencies</li>
+      <li><strong>no_std</strong> and no allocator</li>
+      <li><strong>0</strong> panic paths, checked in CI</li>
+      <li><strong>3</strong> implementations tested against</li>
+    </ul>
+  </section>
+
+  <div class="split">
+    <div>
+      <h2 id="read">Read a device</h2>
+      <p>Five lines. Limits are checked before sending, every call has a timeout, and a late answer is never taken for the next one.</p>
+{{ <rust_file path="includes/snippet-tcp.md" /> | markdown | safe }}
+    </div>
+    <div>
+      <h2 id="serve">Be the device</h2>
+      <p>The server validates every request in the specification's order before your code runs. You bring the bytes, or let <code>TcpServer</code> do it.</p>
+{{ <rust_file path="includes/snippet-server.md" /> | markdown | safe }}
+    </div>
+  </div>
+
+  <section aria-labelledby="why">
+    <h2 id="why">Why modbus-kit</h2>
+    <div class="grid">
+      <div class="card"><h3>Correct by construction</h3><p>126 registers is an error that names the limit, not a frame a device rejects with an exception code you have to look up.</p></div>
+      <div class="card"><h3>Strict matching</h3><p>On TCP the transaction id and the unit must match. A reply that arrives after a timeout is discarded as stale, never handed to the next request.</p></div>
+      <div class="card"><h3>RTU that survives real lines</h3><p>Replies are found by unit, function, length and CRC, not by timing a PC cannot see. Noise and stray bytes are skipped.</p></div>
+      <div class="card"><h3>Runs anywhere</h3><p>A sans-I/O core: blocking clients and a server for <code>std</code>, a forty-line tokio adapter, or a UART on a Cortex-M.</p></div>
+      <div class="card"><h3>Tested against others</h3><p>Every example of the specification byte for byte, tokio-modbus as client and server, rmodbus, modbus-core and Wireshark's dissector. Fuzzed.</p></div>
+      <div class="card"><h3>Honest about security</h3><p>Modbus has no authentication. The crate says so, never panics on hostile bytes, and escapes device text before it reaches your logs.</p></div>
+    </div>
+  </section>
+
+  <section aria-labelledby="guides">
+    <h2 id="guides">Guides</h2>
+    <div class="grid">
+      {% set docs = get_section(path="docs/_index.md") %}
+      {% for p in docs.pages %}
+      <a class="card card-link" href="{{ p.permalink }}"><h3>{{ p.title }}</h3><p>{{ p.description }}</p></a>
+      {% endfor %}
+    </div>
+  </section>
+
+  <section class="faq" aria-labelledby="faq">
+    <h2 id="faq">Questions</h2>
+    {% for item in section.extra.faq %}
+    <details>
+      <summary>{{ item.q }}</summary>
+      <p>{{ item.a }}</p>
+    </details>
+    {% endfor %}
+  </section>
+</div>
+{% endblock %}

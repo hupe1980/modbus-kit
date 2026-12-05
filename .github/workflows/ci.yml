@@ -1,29 +1,182 @@
+# Every gate a change must pass, the same as `just ci` locally. Nothing here deploys or
+# publishes: see site.yml (GitHub Pages) and release.yml (tags).
 name: CI
 
 on:
   push:
-    branches: ['**']
+    branches: [main]
   pull_request:
+  workflow_dispatch:
   workflow_call:
 
+# Read-only token: CI checks, it never writes.
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  RUSTFLAGS: -D warnings
+
 jobs:
-  rust:
+  test:
+    name: test (${{ matrix.rust }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        rust: [stable, "1.85"] # 1.85 = rust-version in Cargo.toml
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - run: rustup toolchain install 1.85.0 --profile minimal
-      - run: cargo +1.85.0 test --locked
-      - run: cargo test --locked
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: ${{ matrix.rust }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - run: cargo test --locked -p modbus-kit
+      - run: cargo test --locked -p modbus-kit --no-default-features --lib
+      - name: the examples run, not only compile
+        run: |
+          set -euo pipefail
+          cargo run --locked --example rtu
+          cargo run --locked --example tokio
+          cargo run --locked --example server & server=$!
+          sleep 2
+          cargo run --locked --example read
+          kill "$server"
+
+  # The claim that matters for firmware: the core builds with no allocator and no std.
+  no_std:
+    name: no_std (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [thumbv7em-none-eabihf, riscv32imac-unknown-none-elf, wasm32-unknown-unknown]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - run: cargo build --locked --target ${{ matrix.target }} --no-default-features
+
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - run: cargo fmt --all --check
-      - run: cargo clippy --locked --all-targets -- -D warnings
-      - run: cargo doc --locked --no-deps
+      - run: cargo clippy --locked --workspace --all-targets
+      - run: cargo package --locked -p modbus-kit
+
+  docs:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@6a52aad76a94a5fbc50d567bb5be24419801c1fb # nightly
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      # As docs.rs builds it: every feature, with the `doc(cfg)` badges.
+      - run: cargo doc --locked --all-features --no-deps -p modbus-kit
         env:
-          RUSTDOCFLAGS: -Dwarnings
-      - run: rustup target add thumbv7em-none-eabihf
-      - run: cargo check --locked --lib --target thumbv7em-none-eabihf
-      - run: cargo package --locked
+          RUSTDOCFLAGS: -D warnings --cfg docsrs
+
+  # A release build for a microcontroller must contain no panic machinery: if a decoder
+  # can panic, the formatting code it needs is linked in and shows up here. LTO is off so
+  # the rlib holds object code; `--cfg panic_check` adds monomorphic instances of the
+  # generic server and client so they are scanned too.
+  panic_free:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          targets: thumbv7em-none-eabihf
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: scan for panic symbols
+        env:
+          RUSTFLAGS: -D warnings --cfg panic_check
+          CARGO_PROFILE_RELEASE_LTO: "false"
+        run: |
+          set -euo pipefail
+          cargo build --locked --release --target thumbv7em-none-eabihf --no-default-features
+          lib=target/thumbv7em-none-eabihf/release/libmodbus_kit.rlib
+          file "$lib" | grep -q 'ar archive' || { echo "::error::$lib is not object code"; exit 1; }
+          nm "$lib" | grep panic_check_server >/dev/null || { echo "::error::panic_check instances missing"; exit 1; }
+          if nm -C "$lib" 2>/dev/null | grep -iE 'panicking|panic_fmt|panic_bounds|slice_index_fail|unwrap_failed|len_mismatch_fail'; then
+            echo "::error::a panic path is reachable from the library"; exit 1
+          fi
+
+  # Differential tests: modbus-core, rmodbus and tokio-modbus as peers, Wireshark as an
+  # independent dissector.
+  oracles:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - run: sudo apt-get update && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y tshark
+      - run: cargo test --locked --release -p modbus-kit-oracles
+
+  # Every decoder of untrusted bytes is fuzzed. One minute each, so a change that adds a
+  # crash is caught; long campaigns run locally (`just fuzz 3600`).
+  fuzz:
+    name: fuzz (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [request, response, tcp_client, rtu_client, server_tcp, server_rtu, words]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@6a52aad76a94a5fbc50d567bb5be24419801c1fb # nightly
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: fuzz
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
+        with:
+          tool: cargo-fuzz
+      # The prebuilt cargo-fuzz is a musl binary and would default to its own target, where
+      # the sanitizers cannot run: name the glibc target.
+      - working-directory: fuzz
+        run: cargo fuzz run --target x86_64-unknown-linux-gnu ${{ matrix.target }} -- -max_total_time=60 -timeout=20 -rss_limit_mb=4096
+      - name: keep the crashing input
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: fuzz-${{ matrix.target }}
+          path: fuzz/artifacts/${{ matrix.target }}
+          if-no-files-found: ignore
+
+  # Licences, advisories, sources (deny.toml); and the published crate has no dependency.
+  deny:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2
+        with:
+          arguments: --all-features
+      - name: no dependencies
+        run: test -z "$(cargo tree --locked -p modbus-kit -e normal --prefix none | tail -n +2)"

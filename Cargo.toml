@@ -1,20 +1,64 @@
 [package]
 name = "modbus-kit"
-version = "0.0.1"
+version = "0.1.0"
 edition = "2024"
 rust-version = "1.85"
-description = "Modbus for Rust, sans-I/O and no_std: starting with the RTU CRC-16"
+description = "Modbus TCP, RTU and RTU over TCP for clients and servers: sans-I/O, no_std, no allocation, no dependencies"
 documentation = "https://docs.rs/modbus-kit"
+homepage = "https://hupe1980.github.io/modbus-kit/"
 repository = "https://github.com/hupe1980/modbus-kit"
 readme = "README.md"
 license = "MIT OR Apache-2.0"
-keywords = ["modbus", "modbus-rtu", "modbus-tcp", "industrial", "no-std"]
-categories = ["embedded", "encoding", "network-programming", "no-std"]
-include = ["/src", "/README.md", "/CHANGELOG.md", "/LICENSE-MIT", "/LICENSE-APACHE"]
+keywords = ["modbus", "modbus-tcp", "modbus-rtu", "sans-io", "no-std"]
+categories = ["embedded", "encoding", "network-programming", "no-std", "parser-implementations"]
+include = ["/src", "/examples", "/site/content/docs", "/site/includes", "/README.md", "/CHANGELOG.md", "/LICENSE-MIT", "/LICENSE-APACHE"]
 
-# No dependencies, on purpose.
+[workspace]
+members = [".", "oracles"]
+exclude = ["fuzz"]
+
+[features]
+default = ["std"]
+# The blocking `TcpClient`, `RtuClient` and `TcpServer`. Adds no dependency.
+std = []
+
+# No dependencies, on purpose: the core builds anywhere, and `just deny` keeps it so.
 [dependencies]
+
+[dev-dependencies]
+# Only for examples/tokio.rs, the async recipe.
+tokio = { version = "1", default-features = false, features = ["rt", "net", "io-util", "time", "macros"] }
+
+[[example]]
+name = "read"
+required-features = ["std"]
+
+[[example]]
+name = "server"
+required-features = ["std"]
+
+[[example]]
+name = "rtu"
+required-features = ["std"]
+
+[[example]]
+name = "tokio"
+required-features = ["std"]
 
 [lints.rust]
 unsafe_code = "forbid"
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(panic_check)"] }
 missing_docs = "warn"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+must_use_candidate = "allow"
+missing_errors_doc = "allow"
+cast_possible_truncation = "allow"
+cast_possible_wrap = "allow"
+cast_sign_loss = "allow"
+similar_names = "allow"
+
+[package.metadata.docs.rs]
+all-features = true

@@ -1,51 +1,69 @@
 #![no_std]
 #![doc = include_str!("../README.md")]
+#![cfg_attr(docsrs, feature(doc_auto_cfg))]
+// Decoding untrusted bytes must never panic: no indexing, unwrap, expect or panic outside tests.
+#![cfg_attr(
+    not(test),
+    deny(clippy::indexing_slicing, clippy::unwrap_used, clippy::expect_used, clippy::panic)
+)]
 
-/// The CRC-16 that closes every Modbus RTU frame (CRC-16/MODBUS).
-///
-/// Polynomial 0xA001 (0x8005 reflected), initial value 0xFFFF, no final XOR. The
-/// checksum goes on the wire low byte first, so append `crc16(frame).to_le_bytes()`.
-/// A received frame, checksum included, is intact when `crc16` over all of it is 0.
-///
-/// ```
-/// use modbus_kit::crc16;
-///
-/// assert_eq!(crc16(b"123456789"), 0x4B37);
-///
-/// // Read 10 holding registers from address 0 of unit 1.
-/// let request = [0x01, 0x03, 0x00, 0x00, 0x00, 0x0A];
-/// assert_eq!(crc16(&request).to_le_bytes(), [0xC5, 0xCD]);
-/// assert_eq!(crc16(&[0x01, 0x03, 0x00, 0x00, 0x00, 0x0A, 0xC5, 0xCD]), 0);
-/// ```
-#[must_use]
-pub const fn crc16(data: &[u8]) -> u16 {
-    let mut crc: u16 = 0xFFFF;
-    let mut i = 0;
-    while i < data.len() {
-        crc ^= data[i] as u16;
-        let mut bit = 0;
-        while bit < 8 {
-            crc = if crc & 1 == 1 { (crc >> 1) ^ 0xA001 } else { crc >> 1 };
-            bit += 1;
-        }
-        i += 1;
-    }
-    crc
-}
+#[cfg(any(feature = "std", test))]
+extern crate std;
 
-#[cfg(test)]
-mod tests {
-    use super::crc16;
+pub mod client;
+mod fmt;
+pub mod pdu;
+pub mod rtu;
+pub mod server;
+pub mod tcp;
+mod unit;
+pub mod words;
 
-    #[test]
-    fn empty_input_is_the_initial_value() {
-        assert_eq!(crc16(&[]), 0xFFFF);
-    }
+#[cfg(panic_check)]
+#[doc(hidden)]
+pub mod panic_check;
 
-    #[test]
-    fn a_flipped_bit_is_detected() {
-        let mut frame = [0x01, 0x03, 0x00, 0x00, 0x00, 0x0A, 0xC5, 0xCD];
-        frame[3] ^= 0x01;
-        assert_ne!(crc16(&frame), 0);
-    }
+#[cfg(feature = "std")]
+pub mod blocking;
+
+pub use fmt::{Escaped, Hex, hex};
+pub use pdu::{Exception, FunctionCode, InvalidRequest, MAX_PDU, ProtocolError, Request, Response, Span};
+pub use rtu::crc16;
+pub use unit::UnitId;
+pub use words::WordOrder;
+
+#[cfg(feature = "std")]
+pub use blocking::{Error, RtuClient, TcpClient, TcpServer};
+
+/// The largest frame of any framing (Modbus TCP: 7-byte header and a 253-byte PDU). A
+/// buffer this long always holds one frame.
+pub const MAX_ADU: usize = tcp::MAX_ADU;
+
+/// The site's examples, compiled and run as doctests like the README's.
+#[cfg(all(doctest, feature = "std"))]
+mod site {
+    #[doc = include_str!("../site/content/docs/async-and-embedded.md")]
+    struct AsyncAndEmbedded;
+    #[doc = include_str!("../site/content/docs/basics.md")]
+    struct Basics;
+    #[doc = include_str!("../site/content/docs/comparison.md")]
+    struct Comparison;
+    #[doc = include_str!("../site/content/docs/getting-started.md")]
+    struct GettingStarted;
+    #[doc = include_str!("../site/content/docs/rtu.md")]
+    struct Rtu;
+    #[doc = include_str!("../site/content/docs/security.md")]
+    struct Security;
+    #[doc = include_str!("../site/content/docs/server.md")]
+    struct Server;
+    #[doc = include_str!("../site/content/docs/status.md")]
+    struct Status;
+    #[doc = include_str!("../site/content/docs/troubleshooting.md")]
+    struct Troubleshooting;
+    #[doc = include_str!("../site/content/docs/values.md")]
+    struct Values;
+    #[doc = include_str!("../site/includes/snippet-tcp.md")]
+    struct SnippetTcp;
+    #[doc = include_str!("../site/includes/snippet-server.md")]
+    struct SnippetServer;
 }

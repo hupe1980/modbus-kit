@@ -1,0 +1,15 @@
+[package]
+name = "modbus-kit-oracles"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.85"
+publish = false
+description = "Differential tests of modbus-kit against other Modbus implementations. Never published."
+license = "MIT OR Apache-2.0"
+
+[dev-dependencies]
+modbus-kit = { path = ".." }
+modbus-core = "0.2"
+rmodbus = { version = "0.13", default-features = false, features = ["std"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "time", "macros"] }
+tokio-modbus = { version = "0.17", default-features = false, features = ["tcp", "tcp-server", "rtu-over-tcp-server"] }

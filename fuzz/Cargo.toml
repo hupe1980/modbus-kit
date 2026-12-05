@@ -1,0 +1,64 @@
+[package]
+name = "modbus-kit-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+modbus-kit = { path = "..", default-features = false }
+
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "request"
+path = "fuzz_targets/request.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "response"
+path = "fuzz_targets/response.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tcp_client"
+path = "fuzz_targets/tcp_client.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "rtu_client"
+path = "fuzz_targets/rtu_client.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "server_tcp"
+path = "fuzz_targets/server_tcp.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "server_rtu"
+path = "fuzz_targets/server_rtu.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "words"
+path = "fuzz_targets/words.rs"
+test = false
+doc = false
+bench = false

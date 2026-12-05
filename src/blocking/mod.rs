@@ -1,0 +1,661 @@
+//! Blocking I/O over `std`, with no dependency: [`TcpClient`] for Modbus TCP and
+//! [`RtuClient`] for a serial port (or RTU over TCP) add timeouts, reconnection and line
+//! timing to the sans-I/O [`Client`]; [`TcpServer`] serves a [`Handler`] on a socket.
+//!
+//! [`Client`]: crate::client::Client
+//! [`Handler`]: crate::server::Handler
+//!
+//! ```no_run
+//! use modbus_kit::TcpClient;
+//!
+//! let mut meter = TcpClient::connect("192.168.1.50:502", 1)?;
+//! let regs = meter.read_holding_registers(40_000, 2)?;
+//! println!("{:04x?}", &regs[..]);
+//! # Ok::<(), modbus_kit::Error>(())
+//! ```
+//!
+//! Every request method lives on [`UnitScope`]; `TcpClient` also has them directly, for its
+//! default unit. On a serial bus there is no default: name the unit per call.
+//!
+//! ```no_run
+//! # fn port() -> std::fs::File { unimplemented!() }
+//! use modbus_kit::RtuClient;
+//!
+//! let mut bus = RtuClient::new(port(), 9600);
+//! let regs = bus.unit(17).read_input_registers(0, 4)?;
+//! bus.broadcast().write_single_coil(0, true)?;
+//! # Ok::<(), modbus_kit::Error>(())
+//! ```
+
+mod rtu;
+mod server;
+mod tcp;
+
+use core::fmt;
+use std::io::{self, Read, Write};
+use std::net::TcpStream;
+use std::thread;
+use std::time::{Duration, Instant};
+use std::vec::Vec;
+
+use crate::client::{Client, Discard, Received};
+use crate::fmt::Escaped;
+use crate::pdu::{Coils, ReadDeviceIdCode, Registers};
+use crate::rtu::Timing;
+use crate::unit::ByteSet;
+use crate::{Exception, InvalidRequest, MAX_ADU, ProtocolError, Request, Response, UnitId};
+
+pub use rtu::{Broadcast, RtuClient};
+pub use server::TcpServer;
+pub use tcp::TcpClient;
+
+/// Why a blocking request failed.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum Error {
+    /// The device answered with an exception.
+    Exception(Exception),
+    /// No answer within the timeout. The request is abandoned; a late answer is discarded.
+    Timeout,
+    /// The request breaks the specification; nothing was sent.
+    Invalid(InvalidRequest),
+    /// The answer breaks the protocol.
+    Protocol(ProtocolError),
+    /// The connection or port failed. A [`TcpClient`] reconnects before its next request.
+    Io(io::Error),
+}
+
+impl Error {
+    /// The device's exception, if that is what this is.
+    pub const fn exception(&self) -> Option<Exception> {
+        match self {
+            Self::Exception(e) => Some(*e),
+            _ => None,
+        }
+    }
+
+    /// Whether asking again may succeed: a timeout, or a busy, acknowledge or gateway
+    /// exception. Nothing is retried for you.
+    pub const fn is_retryable(&self) -> bool {
+        match self {
+            Self::Exception(e) => e.is_retryable(),
+            Self::Timeout => true,
+            _ => false,
+        }
+    }
+
+    /// Whether the connection is lost and has to be opened again.
+    const fn loses_connection(&self) -> bool {
+        matches!(self, Self::Io(_) | Self::Protocol(ProtocolError::BrokenStream { .. }))
+    }
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Exception(e) => write!(f, "device answered {e}"),
+            Self::Timeout => f.write_str("no answer within the timeout"),
+            Self::Invalid(e) => e.fmt(f),
+            Self::Protocol(e) => e.fmt(f),
+            Self::Io(e) => e.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Exception(e) => Some(e),
+            Self::Invalid(e) => Some(e),
+            Self::Protocol(e) => Some(e),
+            Self::Io(e) => Some(e),
+            Self::Timeout => None,
+        }
+    }
+}
+
+impl From<Exception> for Error {
+    fn from(e: Exception) -> Self {
+        Self::Exception(e)
+    }
+}
+
+impl From<InvalidRequest> for Error {
+    fn from(e: InvalidRequest) -> Self {
+        Self::Invalid(e)
+    }
+}
+
+impl From<ProtocolError> for Error {
+    fn from(e: ProtocolError) -> Self {
+        Self::Protocol(e)
+    }
+}
+
+impl From<io::Error> for Error {
+    fn from(e: io::Error) -> Self {
+        Self::Io(e)
+    }
+}
+
+/// A device's identification objects, gathered over as many replies as it needed.
+///
+/// ```no_run
+/// # let mut client = modbus_kit::TcpClient::connect("192.0.2.1:502", 1)?;
+/// use modbus_kit::pdu::ReadDeviceIdCode;
+///
+/// let info = client.read_device_identification(ReadDeviceIdCode::Basic)?;
+/// println!("{info}"); // e.g. "ACME PV-1 1.0", device text escaped
+/// # Ok::<(), modbus_kit::Error>(())
+/// ```
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct DeviceInfo {
+    conformity: u8,
+    objects: Vec<(u8, Vec<u8>)>,
+}
+
+impl DeviceInfo {
+    /// The conformity level the device reported.
+    pub const fn conformity(&self) -> u8 {
+        self.conformity
+    }
+
+    /// The raw value of object `id`.
+    pub fn get(&self, id: u8) -> Option<&[u8]> {
+        self.objects.iter().find(|(i, _)| *i == id).map(|(_, v)| v.as_slice())
+    }
+
+    /// Object 0, escaped for display.
+    pub fn vendor_name(&self) -> Option<Escaped<'_>> {
+        self.get(0).map(Escaped)
+    }
+
+    /// Object 1, escaped for display.
+    pub fn product_code(&self) -> Option<Escaped<'_>> {
+        self.get(1).map(Escaped)
+    }
+
+    /// Object 2, escaped for display.
+    pub fn revision(&self) -> Option<Escaped<'_>> {
+        self.get(2).map(Escaped)
+    }
+
+    /// Every object, in the order received.
+    pub fn objects(&self) -> impl Iterator<Item = (u8, &[u8])> {
+        self.objects.iter().map(|(id, v)| (*id, v.as_slice()))
+    }
+}
+
+impl fmt::Display for DeviceInfo {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (i, (_, value)) in self.objects.iter().filter(|(id, _)| *id <= 2).enumerate() {
+            if i > 0 {
+                f.write_str(" ")?;
+            }
+            Escaped(value).fmt(f)?;
+        }
+        Ok(())
+    }
+}
+
+pub(crate) mod sealed {
+    use super::{Error, Request, Response, UnitId};
+
+    /// A client that can carry out one exchange. Sealed: implemented by this crate's
+    /// clients only.
+    pub trait Link {
+        /// Send `request` to `unit` and wait for the answer; `None` after a broadcast.
+        fn exchange<'b>(
+            &'b mut self,
+            unit: UnitId,
+            request: &Request<'_>,
+        ) -> Result<Option<Response<'b>>, Error>;
+    }
+}
+
+use sealed::Link;
+
+/// The requests of one unit, borrowed from a client: `client.unit(17).read_coils(0, 8)`.
+#[derive(Debug)]
+pub struct UnitScope<'c, L: Link> {
+    link: &'c mut L,
+    unit: UnitId,
+}
+
+/// A reply where the request's shape guarantees one: reaching this is a bug.
+fn mismatch(request: &Request<'_>) -> Error {
+    let f = request.function().0;
+    Error::Protocol(ProtocolError::Function { expected: f, actual: f })
+}
+
+impl<'c, L: Link> UnitScope<'c, L> {
+    pub(crate) fn new(link: &'c mut L, unit: UnitId) -> Self {
+        Self { link, unit }
+    }
+
+    /// The unit this scope talks to.
+    pub const fn unit_id(&self) -> UnitId {
+        self.unit
+    }
+
+    /// Send any request, a custom function included, and get the raw response, which
+    /// borrows the client until its next request. The exception of a refusing device is
+    /// [`Error::Exception`].
+    ///
+    /// ```no_run
+    /// # let mut client = modbus_kit::TcpClient::connect("192.0.2.1:502", 1)?;
+    /// use modbus_kit::{Request, Response};
+    ///
+    /// let request = Request::custom(0x41, &[0x01])?;
+    /// if let Response::Custom { data, .. } = client.unit(3).call(&request)? {
+    ///     println!("{data:02x?}");
+    /// }
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn call(self, request: &Request<'_>) -> Result<Response<'c>, Error> {
+        self.link.exchange(self.unit, request)?.ok_or_else(|| mismatch(request))
+    }
+
+    fn reply(&mut self, request: &Request<'_>) -> Result<Response<'_>, Error> {
+        self.link.exchange(self.unit, request)?.ok_or_else(|| mismatch(request))
+    }
+
+    fn write(&mut self, request: &Request<'_>) -> Result<(), Error> {
+        self.link.exchange(self.unit, request).map(|_| ())
+    }
+
+    /// 01: read `count` coils from `address`.
+    pub fn read_coils(&mut self, address: u16, count: u16) -> Result<Coils, Error> {
+        let request = Request::read_coils(address, count)?;
+        let bits = self.reply(&request)?.bits().ok_or_else(|| mismatch(&request))?;
+        Coils::try_from(bits).map_err(|_| mismatch(&request))
+    }
+
+    /// 02: read `count` discrete inputs from `address`.
+    pub fn read_discrete_inputs(&mut self, address: u16, count: u16) -> Result<Coils, Error> {
+        let request = Request::read_discrete_inputs(address, count)?;
+        let bits = self.reply(&request)?.bits().ok_or_else(|| mismatch(&request))?;
+        Coils::try_from(bits).map_err(|_| mismatch(&request))
+    }
+
+    /// 03: read `count` holding registers from `address`.
+    pub fn read_holding_registers(&mut self, address: u16, count: u16) -> Result<Registers, Error> {
+        let request = Request::read_holding_registers(address, count)?;
+        self.registers(&request)
+    }
+
+    /// 04: read `count` input registers from `address`.
+    pub fn read_input_registers(&mut self, address: u16, count: u16) -> Result<Registers, Error> {
+        let request = Request::read_input_registers(address, count)?;
+        self.registers(&request)
+    }
+
+    fn registers(&mut self, request: &Request<'_>) -> Result<Registers, Error> {
+        let words = self.reply(request)?.registers().ok_or_else(|| mismatch(request))?;
+        Registers::try_from(words).map_err(|_| mismatch(request))
+    }
+
+    /// 05: switch one coil on or off.
+    pub fn write_single_coil(&mut self, address: u16, value: bool) -> Result<(), Error> {
+        self.write(&Request::write_single_coil(address, value))
+    }
+
+    /// 06: write one holding register.
+    pub fn write_single_register(&mut self, address: u16, value: u16) -> Result<(), Error> {
+        self.write(&Request::write_single_register(address, value))
+    }
+
+    /// 15: write coils from `address` on.
+    pub fn write_multiple_coils(&mut self, address: u16, values: &[bool]) -> Result<(), Error> {
+        self.write(&Request::write_multiple_coils(address, values)?)
+    }
+
+    /// 16: write holding registers from `address` on.
+    pub fn write_multiple_registers(&mut self, address: u16, values: &[u16]) -> Result<(), Error> {
+        self.write(&Request::write_multiple_registers(address, values)?)
+    }
+
+    /// 22: set one holding register to `(current & and_mask) | (or_mask & !and_mask)`.
+    pub fn mask_write_register(&mut self, address: u16, and_mask: u16, or_mask: u16) -> Result<(), Error> {
+        self.write(&Request::mask_write_register(address, and_mask, or_mask))
+    }
+
+    /// 23: write `values` from `write_address` on, then read `read_count` registers from
+    /// `read_address`, in one exchange.
+    pub fn read_write_multiple_registers(
+        &mut self,
+        read_address: u16,
+        read_count: u16,
+        write_address: u16,
+        values: &[u16],
+    ) -> Result<Registers, Error> {
+        let request =
+            Request::read_write_multiple_registers(read_address, read_count, write_address, values)?;
+        self.registers(&request)
+    }
+
+    /// 43/14: read the device identification objects of `code`, following "more follows"
+    /// until the device has sent them all. [`ReadDeviceIdCode::Individual`] reads object 0
+    /// alone.
+    pub fn read_device_identification(&mut self, code: ReadDeviceIdCode) -> Result<DeviceInfo, Error> {
+        let mut info = DeviceInfo::default();
+        let mut asked = ByteSet::EMPTY;
+        let mut object = 0u8;
+        loop {
+            if !asked.insert(object) {
+                return Err(Error::Protocol(ProtocolError::DeviceIdentification));
+            }
+            let request = Request::read_device_identification(code, object);
+            let Response::ReadDeviceIdentification(reply) = self.reply(&request)? else {
+                return Err(mismatch(&request));
+            };
+            info.conformity = reply.conformity;
+            for o in reply.objects() {
+                if info.get(o.id).is_none() {
+                    info.objects.push((o.id, o.value.to_vec()));
+                }
+            }
+            if !reply.more_follows || code == ReadDeviceIdCode::Individual {
+                return Ok(info);
+            }
+            object = reply.next_object;
+        }
+    }
+
+    /// 43/14 individual access: the value of one object.
+    pub fn read_device_object(&mut self, id: u8) -> Result<Vec<u8>, Error> {
+        let request = Request::read_device_identification(ReadDeviceIdCode::Individual, id);
+        let Response::ReadDeviceIdentification(reply) = self.reply(&request)? else {
+            return Err(mismatch(&request));
+        };
+        reply.get(id).map(<[u8]>::to_vec).ok_or(Error::Protocol(ProtocolError::DeviceIdentification))
+    }
+}
+
+/// What one read from the connection or port gave.
+pub(crate) enum Recv {
+    Bytes(usize),
+    Silence,
+    Closed,
+}
+
+/// The I/O under an [`Engine`].
+pub(crate) trait Transport {
+    fn send(&mut self, frame: &[u8]) -> io::Result<()>;
+    fn recv(&mut self, buf: &mut [u8], deadline: Instant) -> io::Result<Recv>;
+}
+
+impl Transport for TcpStream {
+    fn send(&mut self, frame: &[u8]) -> io::Result<()> {
+        self.write_all(frame)
+    }
+
+    fn recv(&mut self, buf: &mut [u8], deadline: Instant) -> io::Result<Recv> {
+        let Some(left) = deadline.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()) else {
+            return Ok(Recv::Silence);
+        };
+        self.set_read_timeout(Some(left))?;
+        match self.read(buf) {
+            Ok(0) => Ok(Recv::Closed),
+            Ok(n) => Ok(Recv::Bytes(n)),
+            Err(e) if silent(&e) => Ok(Recv::Silence),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+/// A serial port, or a stream carrying RTU frames: reads return after the port's own
+/// timeout, which counts as silence.
+#[derive(Debug)]
+pub(crate) struct Port<P> {
+    pub(crate) inner: P,
+    /// A read of 0 bytes means the peer closed (a TCP stream), not silence (a serial port).
+    pub(crate) eof_is_closed: bool,
+}
+
+impl<P: Read + Write> Transport for Port<P> {
+    fn send(&mut self, frame: &[u8]) -> io::Result<()> {
+        self.inner.write_all(frame)?;
+        self.inner.flush()
+    }
+
+    fn recv(&mut self, buf: &mut [u8], _deadline: Instant) -> io::Result<Recv> {
+        let started = Instant::now();
+        let got = match self.inner.read(buf) {
+            Ok(0) if self.eof_is_closed => return Ok(Recv::Closed),
+            Ok(0) => Recv::Silence,
+            Ok(n) => return Ok(Recv::Bytes(n)),
+            Err(e) if silent(&e) => Recv::Silence,
+            Err(e) => return Err(e),
+        };
+        // A port that returns at once when nothing is there would spin.
+        if started.elapsed() < Duration::from_micros(200) {
+            thread::sleep(Duration::from_micros(500));
+        }
+        Ok(got)
+    }
+}
+
+/// Connect to the first address that answers within 3 s, with Nagle off.
+pub(crate) fn tcp_open(addrs: &[std::net::SocketAddr]) -> io::Result<TcpStream> {
+    let mut last = io::Error::new(io::ErrorKind::InvalidInput, "no address to connect to");
+    for addr in addrs {
+        match TcpStream::connect_timeout(addr, Duration::from_secs(3)) {
+            Ok(stream) => {
+                stream.set_nodelay(true)?;
+                return Ok(stream);
+            }
+            Err(e) => last = e,
+        }
+    }
+    Err(last)
+}
+
+fn silent(e: &io::Error) -> bool {
+    matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted)
+}
+
+/// Serial line state.
+#[derive(Debug)]
+struct Line {
+    timing: Timing,
+    /// The silence after which buffered bytes are all there is. At least 20 ms: USB serial
+    /// adapters deliver in bursts with gaps far longer than 3.5 characters.
+    gap: Duration,
+    last_rx: Option<Instant>,
+    quiet_until: Option<Instant>,
+    /// Bytes from a failed exchange may still arrive; drain them before sending.
+    dirty: bool,
+}
+
+const BUF: usize = 2 * MAX_ADU;
+
+/// The exchange loop shared by the blocking clients.
+#[derive(Debug)]
+pub(crate) struct Engine {
+    client: Client,
+    buf: [u8; BUF],
+    have: usize,
+    pending: usize,
+    pub(crate) timeout: Duration,
+    line: Option<Line>,
+}
+
+impl Engine {
+    pub(crate) const fn tcp(timeout: Duration) -> Self {
+        Self { client: Client::tcp(), buf: [0; BUF], have: 0, pending: 0, timeout, line: None }
+    }
+
+    pub(crate) fn rtu(client: Client, timing: Timing, timeout: Duration) -> Self {
+        let gap = timing.t3_5.max(Duration::from_millis(20));
+        let line = Line { timing, gap, last_rx: None, quiet_until: None, dirty: true };
+        Self { client, buf: [0; BUF], have: 0, pending: 0, timeout, line: Some(line) }
+    }
+
+    pub(crate) fn set_turnaround(&mut self, turnaround: Duration) {
+        if let Some(line) = &mut self.line {
+            line.timing.turnaround = turnaround;
+        }
+    }
+
+    /// Forget everything buffered and outstanding (a new connection).
+    pub(crate) fn reset(&mut self) {
+        self.client.abandon();
+        self.have = 0;
+        self.pending = 0;
+    }
+
+    fn consume(&mut self, n: usize) {
+        let n = n.min(self.have);
+        self.buf.copy_within(n..self.have, 0);
+        self.have -= n;
+    }
+
+    fn fail(&mut self) {
+        self.client.abandon();
+        if let Some(line) = &mut self.line {
+            line.dirty = true;
+        }
+    }
+
+    /// Serial: wait out the turnaround after a broadcast, drain a failed exchange's late
+    /// bytes, and keep 3.5 characters of silence before sending.
+    fn settle<T: Transport>(&mut self, io: &mut T) -> Result<(), Error> {
+        let timeout = self.timeout;
+        let Some(line) = &mut self.line else { return Ok(()) };
+        self.have = 0;
+        if let Some(until) = line.quiet_until.take() {
+            if let Some(wait) = until.checked_duration_since(Instant::now()) {
+                thread::sleep(wait);
+            }
+        }
+        if line.dirty {
+            let cap = Instant::now() + timeout;
+            let mut scratch = [0; 64];
+            loop {
+                match io.recv(&mut scratch, cap)? {
+                    Recv::Bytes(_) => line.last_rx = Some(Instant::now()),
+                    Recv::Closed => return Err(Error::Io(io::ErrorKind::UnexpectedEof.into())),
+                    Recv::Silence if line.last_rx.is_none_or(|t| t.elapsed() >= line.gap) => break,
+                    Recv::Silence => {}
+                }
+                if Instant::now() >= cap {
+                    break;
+                }
+            }
+            line.dirty = false;
+        } else if let Some(since) = line.last_rx.map(|t| t.elapsed()) {
+            if let Some(wait) = line.timing.t3_5.checked_sub(since) {
+                thread::sleep(wait);
+            }
+        }
+        Ok(())
+    }
+
+    /// One request, one answer. The answer borrows the receive buffer until the next call.
+    pub(crate) fn exchange<'b, T: Transport>(
+        &'b mut self,
+        io: &mut T,
+        unit: UnitId,
+        request: &Request<'_>,
+    ) -> Result<Option<Response<'b>>, Error> {
+        if self.timeout.is_zero() {
+            // Refused before sending: the request would run on the device and then fail.
+            return Err(Error::Io(io::Error::new(io::ErrorKind::InvalidInput, "the timeout is zero")));
+        }
+        self.consume(self.pending);
+        self.pending = 0;
+        self.settle(io)?;
+        let mut frame = [0; MAX_ADU];
+        let n = self.client.send(unit, request, &mut frame).map_err(|e| match e {
+            crate::client::SendError::Invalid(e) => Error::Invalid(e),
+            other => Error::Io(io::Error::other(other)),
+        })?;
+        if let Err(e) = io.send(frame.get(..n).unwrap_or_default()) {
+            self.fail();
+            return Err(Error::Io(e));
+        }
+        if !self.client.is_waiting() {
+            if let Some(line) = &mut self.line {
+                line.quiet_until = Some(Instant::now() + line.timing.turnaround);
+            }
+            return Ok(None);
+        }
+        let deadline = Instant::now() + self.timeout;
+        let mut quiet = false;
+        let consumed = loop {
+            let buf = self.buf.get(..self.have).unwrap_or_default();
+            let received = if quiet { self.client.idle(buf) } else { self.client.receive(buf) };
+            quiet = false;
+            match received {
+                Received::Reply { consumed, .. } => break consumed,
+                // TCP: the device answered this very request, under another unit. On
+                // RTU another device may share the line, so keep listening there.
+                Received::Discarded { consumed, why: Discard::ForeignUnit { unit, expected } }
+                    if self.line.is_none() =>
+                {
+                    self.consume(consumed);
+                    self.fail();
+                    return Err(Error::Protocol(ProtocolError::Unit {
+                        expected: expected.0,
+                        actual: unit.0,
+                    }));
+                }
+                Received::Discarded { consumed, .. } => {
+                    self.consume(consumed);
+                    continue;
+                }
+                Received::Invalid { error, consumed } => {
+                    self.consume(consumed);
+                    self.fail();
+                    return Err(Error::Protocol(error));
+                }
+                Received::Broken { length } => {
+                    self.have = 0;
+                    self.fail();
+                    return Err(Error::Protocol(ProtocolError::BrokenStream { length }));
+                }
+                Received::NeedMore => {}
+            }
+            if self.have == BUF {
+                self.have = 0;
+            }
+            if Instant::now() >= deadline {
+                self.fail();
+                return Err(Error::Timeout);
+            }
+            let free = self.buf.get_mut(self.have..).unwrap_or_default();
+            match io.recv(free, deadline) {
+                Ok(Recv::Bytes(n)) => {
+                    self.have += n;
+                    if let Some(line) = &mut self.line {
+                        line.last_rx = Some(Instant::now());
+                    }
+                }
+                Ok(Recv::Silence) => {
+                    if let Some(line) = &self.line {
+                        quiet = self.have > 0 && line.last_rx.is_some_and(|t| t.elapsed() >= line.gap);
+                    }
+                }
+                Ok(Recv::Closed) => {
+                    self.fail();
+                    return Err(Error::Io(io::Error::new(io::ErrorKind::UnexpectedEof, "connection closed")));
+                }
+                Err(e) => {
+                    self.fail();
+                    return Err(Error::Io(e));
+                }
+            }
+        };
+        self.pending = consumed;
+        let pdu = match self.line {
+            Some(_) => self.buf.get(1..consumed.saturating_sub(2)),
+            None => self.buf.get(crate::tcp::HEADER_LEN..consumed),
+        };
+        match Response::decode(pdu.unwrap_or_default(), request) {
+            Ok(Ok(response)) => Ok(Some(response)),
+            Ok(Err(exception)) => Err(Error::Exception(exception)),
+            Err(error) => Err(Error::Protocol(error)),
+        }
+    }
+}

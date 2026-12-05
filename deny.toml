@@ -1,0 +1,30 @@
+# `cargo deny check`: licences, advisories, bans and sources.
+#
+# The library has no dependencies. What this checks is the graph the tests,
+# examples and the unpublished `oracles` crate pull in (tokio, tokio-modbus, rmodbus,
+# modbus-core): it runs in CI, so it is part of the supply chain.
+
+[graph]
+all-features = true
+
+[advisories]
+version = 2
+yanked = "deny"
+
+[licenses]
+version = 2
+allow = ["Apache-2.0", "MIT"]
+confidence-threshold = 0.9
+
+[bans]
+# The oracles' trees are not ours to deduplicate; the library itself has no tree.
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+# rodbus forbids its use as a reference, oracle or test peer for another
+# implementation.
+deny = [{ crate = "rodbus" }]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
