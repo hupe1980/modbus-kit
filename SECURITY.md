@@ -6,7 +6,9 @@ a different request, on any input, is a security bug.
 
 Modbus itself has no authentication and no encryption, and a CRC or a matching reply
 proves nothing about who sent a frame. Keep Modbus on a segmented network, behind a VPN,
-or wrap it in TLS yourself. See [THREAT_MODEL.md](THREAT_MODEL.md) for what the crate
+or use Modbus/TCP Security: `TcpClient::connect_with` and `TcpServer::serve_with` carry
+a TLS stream you build (rustls, native-tls), with mutual authentication; see the
+[security guide](https://hupe1980.github.io/modbus-kit/docs/security/). See [THREAT_MODEL.md](THREAT_MODEL.md) for what the crate
 defends against and what it cannot.
 
 ## Reporting

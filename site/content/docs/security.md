@@ -1,6 +1,6 @@
 +++
 title = "Security"
-description = "What Modbus can and cannot protect, what modbus-kit guarantees on hostile input, and how to deploy it."
+description = "What Modbus can and cannot protect, Modbus/TCP Security (TLS, port 802) with modbus-kit, what it guarantees on hostile input, and how to deploy it."
 weight = 60
 +++
 
@@ -14,13 +14,66 @@ write can be replayed.
 
 No library can change that. Deploy accordingly:
 
-- Keep Modbus on a segmented network, behind a VPN, or behind a gateway that filters.
+- Keep Modbus on a segmented network, behind a VPN, or behind a gateway that filters;
+  where devices offer it, use Modbus/TCP Security (below).
 - Bind servers and simulators to loopback unless they must be reachable.
 - Restrict which units a server answers with `Server::units`.
 - Treat every value a device returns as a claim, not a fact, if the network is shared.
 
-Modbus/TCP Security (TLS on port 802) is not implemented. Because the core is sans-I/O,
-you can drive `Client` or `Server` over a TLS stream of your choice.
+## Modbus/TCP Security (TLS, port 802)
+
+Modbus/TCP Security ("mbaps", which Secure SunSpec Modbus builds on) carries unchanged
+Modbus TCP inside mutual TLS 1.2 or newer, with the client's role in its certificate
+(OID `1.3.6.1.4.1.50316.802.1`, a UTF8String). Build the stream with rustls or
+native-tls; modbus-kit adds no dependency.
+
+{% <rust> %}
+```rust,no_run
+# fn tls(tcp: std::net::TcpStream) -> std::io::Result<std::net::TcpStream> { Ok(tcp) }
+use std::{net::TcpStream, time::Duration};
+use modbus_kit::TcpClient;
+
+let mut inverter = TcpClient::connect_with(|| {
+    let tcp = TcpStream::connect("192.168.1.60:802")?;
+    tcp.set_read_timeout(Some(Duration::from_millis(100)))?;
+    tls(tcp) // rustls::StreamOwned::new(ClientConnection::new(config, name)?, tcp)
+}, 1)?;
+let power = inverter.read_holding_registers(40_083, 2)?;
+# Ok::<(), modbus_kit::Error>(())
+```
+{% </rust> %}
+
+- **Set a read timeout on the socket** (about 100 ms): the client counts a timed-out
+  read as silence and keeps its own deadline, so a silent device ends in
+  `Error::Timeout`.
+- **The client reconnects through your function** before the next request after a
+  loss; a request is never sent twice. `from_stream` takes a stream once and does not
+  reconnect.
+- **`get_ref()` is the TLS session**, e.g. for the device's certificate.
+
+A device or simulator serves TLS with `TcpServer::serve_with`. Every limit of `serve`
+applies, and the idle timeout closes a peer that never finishes its handshake.
+
+{% <rust> %}
+```rust,no_run
+# fn tls(tcp: std::net::TcpStream) -> std::io::Result<std::net::TcpStream> { Ok(tcp) }
+use std::sync::{Arc, Mutex};
+use modbus_kit::{TcpServer, server::Memory};
+
+let device = Arc::new(Mutex::new(Memory::<0, 0, 100, 0>::new()));
+// e.g. Ok(rustls::StreamOwned::new(ServerConnection::new(config)?, tcp))
+TcpServer::bind("0.0.0.0:802")?.serve_with(&device, |tcp| tls(tcp))?;
+# Ok::<(), std::io::Error>(())
+```
+{% </rust> %}
+
+Refuse peers in the TLS configuration (rustls' `WebPkiClientVerifier`, wrapped to
+require a role). The handler sees requests, not peers: **per-request authorization by
+role is not provided**. A resumed TLS session sends no certificate, so keep the role with
+the session.
+
+The complete rustls example, with a CA, both certificates and a refused peer, runs as a
+test: [oracles/tests/tls.rs](https://github.com/hupe1980/modbus-kit/blob/main/oracles/tests/tls.rs).
 
 ## What modbus-kit guarantees
 

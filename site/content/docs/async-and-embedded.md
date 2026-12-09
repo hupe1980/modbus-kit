@@ -56,7 +56,7 @@ second: Ok([1])
 ## Firmware
 
 ```toml
-modbus-kit = { version = "0.2", default-features = false }
+modbus-kit = { version = "0.3", default-features = false }
 ```
 
 Without `std` you get the whole core: requests and responses, TCP and RTU framing, the

@@ -1,5 +1,33 @@
 # Changelog
 
+## 0.3.0 (2026-12-09)
+
+Modbus/TCP Security (TLS, port 802) over a stream you build; still no dependency.
+
+Breaking changes:
+
+- `TcpClient` is `TcpClient<S = TcpStream>`; `from_stream` takes any `Read + Write`
+  stream. Code that writes `TcpClient` without a parameter is unchanged.
+- A client made with `from_stream` returns `ErrorKind::NotConnected` once its connection
+  is lost, and from `reconnect`.
+- `TcpClient` is `Send` but no longer `Sync`; share it through a `Mutex` as before.
+
+Added:
+
+- `TcpClient::connect_with(opener, unit)`: connects, and reconnects before the next
+  request after a loss, through your function (a rustls or native-tls stream). A stream
+  other than a `TcpStream` must time out its reads (~100 ms on the socket).
+- `TcpClient::get_mut`; `get_ref` returns the stream, e.g. the TLS session.
+- `TcpServer::serve_with(handler, wrap)`: serve over TLS with every limit of `serve`.
+- `blocking::Link`: one `impl<L: Link> Trait for UnitScope<'_, L>` covers every client.
+- Docs: Modbus/TCP Security, building a crate on top; a rustls example with mutual TLS
+  and the role certificate in `oracles/tests/tls.rs`.
+
+Fixes:
+
+- `TcpServer` flushes after each reply, so a TLS stream sends it at once.
+- `cargo deny` checks the whole workspace, test dependencies included.
+
 ## 0.2.0 (2026-12-05)
 
 Breaking changes:

@@ -1,8 +1,10 @@
 # `cargo deny check`: licences, advisories, bans and sources.
 #
-# The library has no dependencies. What this checks is the graph the tests,
-# examples and the unpublished `oracles` crate pull in (tokio, tokio-modbus, rmodbus,
-# modbus-core): it runs in CI, so it is part of the supply chain.
+# The library has no dependencies. Run with `--workspace` (justfile, CI), advisories, bans
+# and sources cover the graph the tests, examples and the unpublished `oracles` crate pull
+# in (tokio, tokio-modbus, rmodbus, modbus-core, rustls, rcgen): it runs in CI, so it is
+# part of the supply chain. Licences are checked for what ships, which is nothing but the
+# crate itself: cargo-deny leaves dev-dependencies out of the licence check.
 
 [graph]
 all-features = true

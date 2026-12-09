@@ -42,5 +42,13 @@ the crate trusts nothing a client sends; a client trusts nothing a device answer
   and anyone can compute it. A man in the middle can read and change every value.
 - **A device that lies.** A valid reply with wrong values is a valid reply.
 - **Replay.** A recorded write can be sent again; Modbus has no counter or nonce.
-- **Modbus/TCP Security (TLS on port 802)** is not implemented. Wrap the stream yourself
-  and drive the sans-I/O `Client` over it: the core never touches the transport.
+- **A weak TLS configuration.** Modbus/TCP Security is your TLS stream
+  (`TcpClient::connect_with`, `TcpServer::serve_with`): versions, cipher suites,
+  certificate checks and the client's role are your TLS library's configuration. The
+  tested rustls example (`oracles/tests/tls.rs`) verifies both sides and requires a role.
+- **Authorization by role.** `TcpServer` over TLS serves every peer the TLS configuration
+  accepts; its handler sees requests, not peers, so per-request authorization by the
+  certificate's role is not provided. A resumed TLS session sends no certificate.
+- **A stream that never times out.** A `TcpClient` over a stream other than a plain
+  `TcpStream` keeps its deadline only if the stream's reads time out (set a read timeout
+  on the socket beneath); otherwise a silent device blocks the calling thread.

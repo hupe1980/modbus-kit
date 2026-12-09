@@ -47,7 +47,7 @@ assert_eq!(err.to_string(), "read holding registers (0x03): count 126 exceeds th
 | **Client** (sans-I/O) | strict matching: on TCP the transaction id *and* the unit must match; a late reply after a timeout is reported as stale, never taken for the next answer |
 | **RTU** (RS-485) | frames found by content (function, byte count, CRC), not by timing a PC cannot see; noise, a leading `0x00` and contradicting headers skipped; broadcast writes await nothing; t3.5 and turnaround kept |
 | **Server** (sans-I/O) | a `Handler` trait with defaults, a ready-made `Memory` store; checks in the specification's order (01 → 03 → 02) before your code runs; silent on broadcast, other units and bad CRC |
-| **Blocking I/O** (`std`, no dependency) | `TcpClient` with reconnect, `RtuClient` over any `Read + Write` port; `.unit(n)`, `.broadcast()`, `with_trace`; timeouts that say what was discarded; `TcpServer` for simulators |
+| **Blocking I/O** (`std`, no dependency) | `TcpClient` with reconnect, over a socket or your TLS stream (Modbus/TCP Security); `RtuClient` over any `Read + Write` port; `.unit(n)`, `.broadcast()`, `with_trace`; timeouts that say what was discarded; `TcpServer` for simulators |
 | **Values** | `WordOrder` (ABCD, CDAB, BADC, DCBA) for 32/64-bit integers and floats, text from registers with control characters escaped |
 | **Firmware** | the core builds for Cortex-M and RISC-V without allocator (embassy or bare metal); its release build has no panic path, checked in CI |
 
@@ -135,7 +135,9 @@ if let Received::Reply { reply, .. } = client.receive(&reply) {
 **Modbus has no authentication and no encryption.** Anyone who can reach a device's port
 can read and write everything it exposes, and a CRC only detects line noise: it does not
 say who sent a frame. Keep Modbus on a segmented network or behind a VPN; a server built
-with this crate answers every client that reaches it. What the crate does guarantee:
+with this crate answers every client that reaches it. For Modbus/TCP Security (mutual
+TLS, port 802), `TcpClient::connect_with` and `TcpServer::serve_with` carry the rustls or
+native-tls stream you build. What the crate does guarantee:
 malformed, truncated and hostile bytes are errors, never panics (fuzzed); a late or
 foreign reply is never taken for the answer; device text is escaped before display. See
 [SECURITY.md](https://github.com/hupe1980/modbus-kit/blob/main/SECURITY.md) and [THREAT_MODEL.md](https://github.com/hupe1980/modbus-kit/blob/main/THREAT_MODEL.md).

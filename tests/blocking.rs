@@ -420,6 +420,7 @@ fn a_trace_sees_every_frame_both_ways() {
 fn clients_and_server_move_between_threads() {
     fn send<T: Send>() {}
     send::<TcpClient>();
+    send::<TcpClient<Wrapped>>();
     send::<RtuClient<std::fs::File>>();
     send::<TcpServer>();
     send::<Error>();
@@ -509,4 +510,171 @@ fn a_tcp_timeout_after_a_stale_reply_says_so() {
     assert!(matches!(client.read_holding_registers(0, 1), Err(Error::Timeout { discarded: None })));
     let err = client.read_holding_registers(0, 1).unwrap_err();
     assert!(matches!(err, Error::Timeout { discarded: Some(Discard::Stale { transaction: 0 }) }), "{err:?}");
+}
+
+/// A stream that is not a plain `TcpStream` (as a TLS stream is not): the client must
+/// rely on the socket's read timeout and keep its own deadline.
+struct Wrapped(TcpStream);
+
+impl Read for Wrapped {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.0.read(buf)
+    }
+}
+
+impl Write for Wrapped {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.write(buf)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.flush()
+    }
+}
+
+/// Read one MBAP read-holding request and answer it with `value`.
+fn answer_one_read(s: &mut TcpStream, value: u16) {
+    let req = read_n(s, 12);
+    let [hi, lo] = value.to_be_bytes();
+    s.write_all(&[req[0], req[1], 0, 0, 0, 5, req[6], 3, 2, hi, lo]).unwrap();
+}
+
+#[test]
+fn a_plain_stream_handed_over_keeps_the_exact_deadline() {
+    let addr = scripted(vec![Box::new(|mut s: TcpStream| {
+        let _ = s.read(&mut [0; 64]);
+        thread::sleep(Duration::from_secs(2));
+    })]);
+    // No read timeout on the socket: the client sets the time left before each read.
+    let stream = TcpStream::connect(addr).unwrap();
+    let mut client = TcpClient::from_stream(stream, 1).unwrap().with_timeout(Duration::from_millis(300));
+    let started = Instant::now();
+    assert!(matches!(client.read_holding_registers(0, 1), Err(Error::Timeout { discarded: None })));
+    assert!(started.elapsed() < Duration::from_millis(450), "{:?}", started.elapsed());
+}
+
+#[test]
+fn a_stream_that_times_out_its_reads_carries_every_request_and_times_out() {
+    let (addr, _) = spawn_server(Server::tcp(), Mem::new());
+    let open = move || {
+        let tcp = TcpStream::connect(addr)?;
+        tcp.set_read_timeout(Some(Duration::from_millis(50)))?;
+        Ok(Wrapped(tcp))
+    };
+    let mut client = TcpClient::connect_with(open, 1).unwrap();
+    client.write_multiple_registers(0, &[1, 2, 3]).unwrap();
+    assert_eq!(client.read_holding_registers(0, 3).unwrap()[..], [1, 2, 3]);
+    assert_eq!(client.unit(9).read_holding_registers(0, 1).unwrap()[..], [1]);
+
+    let silent = scripted(vec![Box::new(|mut s: TcpStream| {
+        let _ = s.read(&mut [0; 64]);
+        thread::sleep(Duration::from_secs(2));
+    })]);
+    let tcp = TcpStream::connect(silent).unwrap();
+    tcp.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
+    let mut client =
+        TcpClient::from_stream(Wrapped(tcp), 1).unwrap().with_timeout(Duration::from_millis(300));
+    let started = Instant::now();
+    assert!(matches!(client.read_holding_registers(0, 1), Err(Error::Timeout { discarded: None })));
+    let took = started.elapsed();
+    assert!(took >= Duration::from_millis(300) && took < Duration::from_millis(450), "{took:?}");
+}
+
+#[test]
+fn an_opener_reopens_before_the_next_request_and_nothing_is_sent_twice() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static SECOND: AtomicUsize = AtomicUsize::new(0);
+    let addr = scripted(vec![
+        Box::new(|mut s: TcpStream| answer_one_read(&mut s, 7)), // then closes
+        Box::new(|mut s: TcpStream| {
+            answer_one_read(&mut s, 8);
+            SECOND.fetch_add(1, Ordering::SeqCst);
+            s.set_read_timeout(Some(Duration::from_millis(300))).unwrap();
+            if let Ok(n) = s.read(&mut [0; 64]) {
+                SECOND.fetch_add(n, Ordering::SeqCst); // a resent request would land here
+            }
+        }),
+    ]);
+    let opened = Arc::new(Mutex::new(0));
+    let count = Arc::clone(&opened);
+    let mut client = TcpClient::connect_with(
+        move || {
+            *count.lock().unwrap() += 1;
+            Wrapped::open(addr)
+        },
+        1,
+    )
+    .unwrap();
+    assert_eq!(client.read_holding_registers(0, 1).unwrap()[..], [7]);
+    thread::sleep(Duration::from_millis(50));
+    assert!(matches!(client.read_holding_registers(0, 1), Err(Error::Io(_))), "the lost request fails");
+    assert_eq!(*opened.lock().unwrap(), 1, "no reconnection inside a request");
+    assert_eq!(client.read_holding_registers(0, 1).unwrap()[..], [8]);
+    assert_eq!(*opened.lock().unwrap(), 2);
+    thread::sleep(Duration::from_millis(400));
+    assert_eq!(SECOND.load(Ordering::SeqCst), 1, "the second connection saw one request only");
+}
+
+impl Wrapped {
+    fn open(addr: std::net::SocketAddr) -> std::io::Result<Self> {
+        let tcp = TcpStream::connect(addr)?;
+        tcp.set_read_timeout(Some(Duration::from_millis(50)))?;
+        Ok(Self(tcp))
+    }
+}
+
+#[test]
+fn a_client_made_from_a_stream_says_it_cannot_reconnect() {
+    let addr = scripted(vec![Box::new(|mut s: TcpStream| {
+        let _ = s.read(&mut [0; 64]); // and close
+    })]);
+    let mut client = TcpClient::from_stream(Wrapped::open(addr).unwrap(), 1).unwrap();
+    assert!(matches!(client.read_holding_registers(0, 1), Err(Error::Io(_))));
+    let Err(Error::Io(e)) = client.read_holding_registers(0, 1) else { panic!("expected an I/O error") };
+    assert_eq!(e.kind(), std::io::ErrorKind::NotConnected);
+    assert_eq!(client.reconnect().unwrap_err().kind(), std::io::ErrorKind::NotConnected);
+}
+
+#[test]
+fn serve_with_a_refusing_wrap_frees_every_slot_and_serves_wrapped_streams() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let server = TcpServer::bind("127.0.0.1:0").unwrap();
+    let addr = server.local_addr().unwrap();
+    let device = Arc::new(Mutex::new(Mem::new()));
+    device.lock().unwrap().holding_registers_mut()[0] = 230;
+    let shared = Arc::clone(&device);
+    let seen = AtomicUsize::new(0);
+    thread::spawn(move || {
+        server.serve_with(&shared, move |tcp| {
+            if seen.fetch_add(1, Ordering::SeqCst) < 40 {
+                return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "no certificate"));
+            }
+            Ok(Wrapped(tcp))
+        })
+    });
+    for _ in 0..40 {
+        let mut peer = TcpStream::connect(addr).unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        assert_eq!(peer.read(&mut [0; 8]).unwrap_or(0), 0, "a refused peer is closed");
+    }
+    let mut client = TcpClient::connect(addr, 1).unwrap();
+    assert_eq!(client.read_holding_registers(0, 1).unwrap()[..], [230]);
+}
+
+#[test]
+fn one_impl_serves_the_scopes_of_every_client() {
+    use modbus_kit::blocking::{Link, UnitScope};
+    trait Holding {
+        fn first(&mut self) -> Result<u16, Error>;
+    }
+    impl<L: Link> Holding for UnitScope<'_, L> {
+        fn first(&mut self) -> Result<u16, Error> {
+            Ok(self.read_holding_registers(0, 1)?[0])
+        }
+    }
+    let mut memory = Mem::new();
+    memory.holding_registers_mut()[0] = 42;
+    let (tcp, _) = spawn_server(Server::tcp(), memory.clone());
+    let (rtu, _) = spawn_server(Server::rtu_over_tcp(17).unwrap(), memory);
+    assert_eq!(TcpClient::connect(tcp, 1).unwrap().unit(1).first().unwrap(), 42);
+    assert_eq!(RtuClient::over_tcp(rtu).unwrap().unit(17).first().unwrap(), 42);
 }

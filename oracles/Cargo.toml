@@ -2,7 +2,7 @@
 name = "modbus-kit-oracles"
 version = "0.0.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.88"
 publish = false
 description = "Differential tests of modbus-kit against other Modbus implementations. Never published."
 license = "MIT OR Apache-2.0"
@@ -13,3 +13,7 @@ modbus-core = "0.2"
 rmodbus = { version = "0.13", default-features = false, features = ["std"] }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "time", "macros"] }
 tokio-modbus = { version = "0.17", default-features = false, features = ["tcp", "tcp-server", "rtu-over-tcp-server"] }
+# Modbus/TCP Security end to end (tests/tls.rs): mutual TLS with a role certificate.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+rcgen = "0.14"
+x509-parser = "0.18"

@@ -1,6 +1,7 @@
-//! Blocking I/O over `std`, with no dependency: [`TcpClient`] for Modbus TCP and
-//! [`RtuClient`] for a serial port (or RTU over TCP) add timeouts, reconnection and line
-//! timing to the sans-I/O [`Client`]; [`TcpServer`] serves a [`Handler`] on a socket.
+//! Blocking I/O over `std`, with no dependency: [`TcpClient`] for Modbus TCP (plain or
+//! over a TLS stream you build) and [`RtuClient`] for a serial port (or RTU over TCP) add
+//! timeouts, reconnection and line timing to the sans-I/O [`Client`]; [`TcpServer`] serves
+//! a [`Handler`] on a socket.
 //!
 //! [`Client`]: crate::client::Client
 //! [`Handler`]: crate::server::Handler
@@ -31,6 +32,7 @@ mod rtu;
 mod server;
 mod tcp;
 
+use core::any::Any;
 use core::fmt;
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
@@ -71,7 +73,17 @@ pub enum Error {
 }
 
 impl Error {
-    /// The device's exception, if that is what this is.
+    /// The device's exception, if that is what this is. Exceptions compare by their code,
+    /// so no number is needed:
+    ///
+    /// ```
+    /// use modbus_kit::{Error, Exception};
+    ///
+    /// // A SunSpec walk ends where the device has no more models: 02, not a failure.
+    /// let end = Error::Exception(Exception::from(0x02));
+    /// assert_eq!(end.exception(), Some(Exception::IllegalDataAddress));
+    /// assert!(!matches!(end.exception(), Some(Exception::ServerDeviceFailure)));
+    /// ```
     pub const fn exception(&self) -> Option<Exception> {
         match self {
             Self::Exception(e) => Some(*e),
@@ -209,9 +221,8 @@ impl fmt::Display for DeviceInfo {
 pub(crate) mod sealed {
     use super::{Error, Request, Response, UnitId};
 
-    /// A client that can carry out one exchange. Sealed: implemented by this crate's
-    /// clients only.
-    pub trait Link {
+    /// The exchange behind [`Link`](super::Link); unreachable from other crates.
+    pub trait Exchange {
         /// Send `request` to `unit` and wait for the answer; `None` after a broadcast.
         fn exchange<'b>(
             &'b mut self,
@@ -221,7 +232,30 @@ pub(crate) mod sealed {
     }
 }
 
-use sealed::Link;
+use sealed::Exchange;
+
+/// A modbus-kit client: [`TcpClient`] or [`RtuClient`]. Name it in a bound to write one
+/// impl for every client's [`UnitScope`]; it cannot be implemented outside this crate.
+///
+/// ```
+/// use modbus_kit::blocking::{Error, Link, UnitScope};
+///
+/// trait Holding {
+///     fn holding(&mut self, address: u16, count: u16) -> Result<Vec<u16>, Error>;
+/// }
+///
+/// impl<L: Link> Holding for UnitScope<'_, L> {
+///     fn holding(&mut self, address: u16, count: u16) -> Result<Vec<u16>, Error> {
+///         Ok(self.read_holding_registers(address, count)?.to_vec())
+///     }
+/// }
+/// ```
+///
+/// ```compile_fail
+/// struct Mine;
+/// impl modbus_kit::blocking::Link for Mine {} // sealed: does not compile
+/// ```
+pub trait Link: Exchange {}
 
 /// The requests of one unit, borrowed from a client: `client.unit(17).read_coils(0, 8)`.
 #[derive(Debug)]
@@ -410,24 +444,58 @@ pub(crate) enum Recv {
 
 /// The I/O under an [`Engine`].
 pub(crate) trait Transport {
-    fn send(&mut self, frame: &[u8]) -> io::Result<()>;
+    fn send(&mut self, frame: &[u8], deadline: Instant) -> io::Result<()>;
     fn recv(&mut self, buf: &mut [u8], deadline: Instant) -> io::Result<Recv>;
 }
 
-impl Transport for TcpStream {
-    fn send(&mut self, frame: &[u8]) -> io::Result<()> {
-        self.write_all(frame)
+/// A Modbus TCP stream. A plain `TcpStream` gets the exact time left before each read;
+/// any other stream (TLS) must time out its reads, which count as silence.
+pub(crate) struct Mbap<'s, S>(pub(crate) &'s mut S);
+
+/// The plain socket inside `stream`, if that is what it is.
+pub(crate) fn as_tcp<S: Any>(stream: &mut S) -> Option<&mut TcpStream> {
+    (stream as &mut dyn Any).downcast_mut::<TcpStream>()
+}
+
+impl<S: Read + Write + Any> Transport for Mbap<'_, S> {
+    fn send(&mut self, frame: &[u8], deadline: Instant) -> io::Result<()> {
+        // A write that fails wrote nothing (`io::Write`), so a write that timed out (a TLS
+        // handshake still waiting for the peer) is tried again until the deadline.
+        let mut rest = frame;
+        while !rest.is_empty() {
+            match self.0.write(rest) {
+                Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                Ok(n) => rest = rest.get(n..).unwrap_or_default(),
+                Err(e) if silent(&e) && Instant::now() < deadline => thread::sleep(Duration::from_millis(1)),
+                Err(e) => return Err(e),
+            }
+        }
+        loop {
+            match self.0.flush() {
+                Err(e) if silent(&e) && Instant::now() < deadline => thread::sleep(Duration::from_millis(1)),
+                other => return other,
+            }
+        }
     }
 
     fn recv(&mut self, buf: &mut [u8], deadline: Instant) -> io::Result<Recv> {
         let Some(left) = deadline.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()) else {
             return Ok(Recv::Silence);
         };
-        self.set_read_timeout(Some(left))?;
-        match self.read(buf) {
+        let started = Instant::now();
+        if let Some(tcp) = as_tcp(self.0) {
+            tcp.set_read_timeout(Some(left))?;
+        }
+        match self.0.read(buf) {
             Ok(0) => Ok(Recv::Closed),
             Ok(n) => Ok(Recv::Bytes(n)),
-            Err(e) if silent(&e) => Ok(Recv::Silence),
+            Err(e) if silent(&e) => {
+                // A non-blocking stream returns at once; do not spin on it.
+                if started.elapsed() < Duration::from_micros(200) {
+                    thread::sleep(Duration::from_millis(1));
+                }
+                Ok(Recv::Silence)
+            }
             Err(e) => Err(e),
         }
     }
@@ -443,7 +511,7 @@ pub(crate) struct Port<P> {
 }
 
 impl<P: Read + Write> Transport for Port<P> {
-    fn send(&mut self, frame: &[u8]) -> io::Result<()> {
+    fn send(&mut self, frame: &[u8], _deadline: Instant) -> io::Result<()> {
         self.inner.write_all(frame)?;
         self.inner.flush()
     }
@@ -640,7 +708,7 @@ impl Engine {
         if let Some(trace) = self.trace {
             trace(Direction::Sent, frame);
         }
-        if let Err(e) = io.send(frame) {
+        if let Err(e) = io.send(frame, Instant::now() + self.timeout) {
             self.fail();
             return Err(Error::Io(e));
         }

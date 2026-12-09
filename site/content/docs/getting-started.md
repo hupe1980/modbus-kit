@@ -13,9 +13,9 @@ one off, that is why.
 
 ```toml
 [dependencies]
-modbus-kit = "0.2"
+modbus-kit = "0.3"
 # For a microcontroller (no std, no allocator):
-# modbus-kit = { version = "0.2", default-features = false }
+# modbus-kit = { version = "0.3", default-features = false }
 ```
 
 ## Read and write over TCP
@@ -41,7 +41,10 @@ Every call returns `Result<_, modbus_kit::Error>`:
 | `Protocol(e)` | the answer breaks the protocol | depends on the device |
 | `Io(e)` | the connection failed | yes: the client reconnects first |
 
-`error.is_retryable()` answers the last column; nothing is retried for you. Messages name
+`error.is_retryable()` answers the last column; nothing is retried for you. Exceptions
+compare by their code, so `error.exception() == Some(Exception::IllegalDataAddress)`
+tells "no such register" (the end of a SunSpec model walk) from a failing device without
+a magic number. Messages name
 what happened in words, with the code in hex:
 
 ```text
@@ -109,3 +112,27 @@ println!("{info}"); // "ACME PV-1 1.0", control characters escaped
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 {% </rust> %}
+
+## Building a crate on top
+
+A protocol crate (a SunSpec reader, a vendor driver) can accept every modbus-kit client
+at once: `Link` names them in a bound, and `unit(…)` gives each the same `UnitScope`.
+
+{% <rust> %}
+```rust
+use modbus_kit::blocking::{Error, Link, UnitScope};
+
+pub trait Registers {
+    fn holding(&mut self, address: u16, count: u16) -> Result<Vec<u16>, Error>;
+}
+
+// One impl for TcpClient (plain or TLS) and RtuClient alike.
+impl<L: Link> Registers for UnitScope<'_, L> {
+    fn holding(&mut self, address: u16, count: u16) -> Result<Vec<u16>, Error> {
+        Ok(self.read_holding_registers(address, count)?.to_vec())
+    }
+}
+```
+{% </rust> %}
+
+Devices on port 802 speak Modbus/TCP Security (TLS): see [Security](@/docs/security.md).

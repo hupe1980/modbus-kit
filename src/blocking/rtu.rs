@@ -2,7 +2,8 @@ use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
-use super::sealed::Link;
+use super::Link;
+use super::sealed::Exchange;
 use super::{Engine, Error, Port, UnitScope};
 use crate::client::Client;
 use crate::pdu::{InvalidRequest, Problem};
@@ -140,7 +141,9 @@ fn open_over_tcp(addrs: &[SocketAddr]) -> io::Result<TcpStream> {
     Ok(stream)
 }
 
-impl<P: Read + Write> Link for RtuClient<P> {
+impl<P: Read + Write> Link for RtuClient<P> {}
+
+impl<P: Read + Write> Exchange for RtuClient<P> {
     fn exchange<'b>(
         &'b mut self,
         unit: UnitId,

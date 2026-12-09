@@ -23,7 +23,8 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 /// ([`Self::with_idle_timeout`]), or does not read its replies for 5 s, is closed.
 ///
 /// **Modbus has no authentication**: every client that reaches the address can read and
-/// write everything the handler exposes. Bind to `127.0.0.1` unless the network is yours.
+/// write everything the handler exposes. Bind to `127.0.0.1` unless the network is yours,
+/// or serve over TLS with client certificates ([`Self::serve_with`]).
 ///
 /// ```no_run
 /// use std::sync::{Arc, Mutex};
@@ -72,6 +73,38 @@ impl TcpServer {
 
     /// Serve until the listener fails. Run it on its own thread to keep going.
     pub fn serve<H: Handler + Send + 'static>(self, handler: &Arc<Mutex<H>>) -> io::Result<()> {
+        self.serve_with(handler, Ok)
+    }
+
+    /// Serve each connection through the stream `wrap` makes of it: Modbus/TCP Security
+    /// (TLS on port 802) with rustls' `StreamOwned` or native-tls. Every limit of
+    /// [`Self::serve`] applies.
+    ///
+    /// `wrap` runs on the connection's thread and must not block: build the TLS stream and
+    /// let the handshake run as the connection reads, under the idle timeout. An error
+    /// closes the connection. Refuse peers without an acceptable client certificate in
+    /// the TLS configuration (rustls' `WebPkiClientVerifier`).
+    ///
+    /// The handler sees requests, not peers: authorization by the certificate's role
+    /// (Modbus/TCP Security's role-based access, exception 01) is not provided.
+    ///
+    /// ```no_run
+    /// # fn tls(tcp: std::net::TcpStream) -> std::io::Result<std::net::TcpStream> { Ok(tcp) }
+    /// use std::sync::{Arc, Mutex};
+    /// use modbus_kit::blocking::TcpServer;
+    /// use modbus_kit::server::Memory;
+    ///
+    /// let device = Arc::new(Mutex::new(Memory::<0, 0, 100, 0>::new()));
+    /// TcpServer::bind("0.0.0.0:802")?.serve_with(&device, |tcp| tls(tcp))?;
+    /// # Ok::<(), std::io::Error>(())
+    /// ```
+    pub fn serve_with<H, S, W>(self, handler: &Arc<Mutex<H>>, wrap: W) -> io::Result<()>
+    where
+        H: Handler + Send + 'static,
+        S: Read + Write,
+        W: Fn(TcpStream) -> io::Result<S> + Send + Sync + 'static,
+    {
+        let wrap = Arc::new(wrap);
         let open = Arc::new(AtomicUsize::new(0));
         loop {
             let stream = match self.listener.accept() {
@@ -91,26 +124,33 @@ impl TcpServer {
                 continue; // dropping the stream closes it
             }
             let (server, handler, open) = (self.server.clone(), Arc::clone(handler), Arc::clone(&open));
-            let idle = self.idle;
+            let (idle, wrap) = (self.idle, Arc::clone(&wrap));
             thread::spawn(move || {
-                let _ = connection(stream, server, &handler, idle);
+                let _ = prepare(&stream)
+                    .and_then(|()| wrap(stream))
+                    .and_then(|stream| connection(stream, server, &handler, idle));
                 open.fetch_sub(1, Ordering::AcqRel);
             });
         }
     }
 }
 
+/// The socket's settings, before any wrapping: they hold for a TLS stream on top too.
+fn prepare(stream: &TcpStream) -> io::Result<()> {
+    stream.set_nodelay(true)?;
+    stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
+    // Short reads let RTU-over-TCP framing see the silence that ends a custom function,
+    // and let the idle timeout bound a TLS handshake that never completes.
+    stream.set_read_timeout(Some(Duration::from_millis(20)))
+}
+
 /// One connection until the peer closes it, the stream breaks or an I/O error occurs.
-fn connection<H: Handler>(
-    mut stream: TcpStream,
+fn connection<H: Handler, S: Read + Write>(
+    mut stream: S,
     mut server: Server,
     handler: &Mutex<H>,
     idle: Duration,
 ) -> io::Result<()> {
-    stream.set_nodelay(true)?;
-    stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
-    // Short reads let RTU-over-TCP framing see the silence that ends a custom function.
-    stream.set_read_timeout(Some(Duration::from_millis(20)))?;
     let (mut buf, mut have, mut out) = ([0; 2 * MAX_ADU], 0, [0; MAX_ADU]);
     let (mut quiet, mut last) = (false, Instant::now());
     loop {
@@ -149,6 +189,7 @@ fn connection<H: Handler>(
             }
             Served::Reply { consumed, len } => {
                 stream.write_all(out.get(..len).unwrap_or_default())?;
+                stream.flush()?;
                 last = Instant::now();
                 consumed
             }

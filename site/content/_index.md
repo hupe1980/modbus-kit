@@ -35,6 +35,10 @@ q = "How do I bridge Modbus TCP to RTU?"
 a = "examples/gateway.rs forwards Modbus TCP requests to an RS-485 line or a transparent serial gateway in about sixty lines, answering exception 0B when a device stays silent."
 
 [[extra.faq]]
+q = "Does modbus-kit support Modbus TLS (Modbus/TCP Security, Secure SunSpec Modbus)?"
+a = "Yes, without a dependency: build the TLS stream with rustls or native-tls and pass an opener to TcpClient::connect_with; the client reconnects through it. TcpServer::serve_with serves over TLS. Mutual TLS with the role certificate (OID 1.3.6.1.4.1.50316.802.1) is tested end to end."
+
+[[extra.faq]]
 q = "Is Modbus secure?"
-a = "No. Modbus has no authentication and no encryption; anyone who reaches a device can read and write it. Keep it on a segmented network or behind a VPN. modbus-kit guarantees that hostile bytes never crash it and that a late or foreign reply is never taken for an answer."
+a = "No. Modbus has no authentication and no encryption; anyone who reaches a device can read and write it. Keep it on a segmented network or behind a VPN, or use Modbus/TCP Security where devices offer it. modbus-kit guarantees that hostile bytes never crash it and that a late or foreign reply is never taken for an answer."
 +++

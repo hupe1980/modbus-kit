@@ -60,7 +60,7 @@ panic-free:
 
 # Licences, advisories, sources; and the published crate has no dependency at all.
 deny:
-    cargo deny --all-features check
+    cargo deny --workspace --all-features check
     test -z "$(cargo tree --locked -p modbus-kit -e normal --prefix none | tail -n +2)"
 
 # Differential tests against modbus-core, rmodbus, tokio-modbus and tshark.

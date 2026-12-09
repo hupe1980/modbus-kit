@@ -131,4 +131,5 @@ TCP server answers every unit unless `units` restricts it.
 ## Security
 
 Modbus has no authentication: a server answers every client that reaches it. Bind to
-loopback or a segmented network. See [Security](@/docs/security.md).
+loopback or a segmented network, or serve Modbus/TCP Security with
+`TcpServer::serve_with` and a TLS stream (see [Security](@/docs/security.md)).

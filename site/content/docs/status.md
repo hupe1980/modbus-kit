@@ -32,7 +32,8 @@ welcome as issues.
 ## Not implemented
 
 - Modbus ASCII.
-- Modbus/TCP Security (TLS, port 802); the core can run over a TLS stream you provide.
+- Authorization by certificate role inside `TcpServer` (Modbus/TCP Security itself is
+  supported by bringing a TLS stream; see [Security](@/docs/security.md)).
 - Typed serial-line diagnostics (07, 08, 11, 12, 17), file records (20, 21) and FIFO
   (24); use `Request::custom`.
 - An async client in the crate; see [Async and firmware](@/docs/async-and-embedded.md)

@@ -1,9 +1,9 @@
 [package]
 name = "modbus-kit"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.85"
-description = "Modbus TCP, RTU (RS-485) and RTU over TCP clients and servers: sans-I/O, no_std, no allocation, no dependencies"
+description = "Modbus TCP (plain or TLS), RTU (RS-485) and RTU over TCP clients and servers: sans-I/O, no_std, no allocation, no dependencies"
 documentation = "https://docs.rs/modbus-kit"
 homepage = "https://hupe1980.github.io/modbus-kit/"
 repository = "https://github.com/hupe1980/modbus-kit"

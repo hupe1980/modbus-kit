@@ -1,18 +1,19 @@
 +++
 title = "Compared"
-description = "A tokio-modbus alternative? modbus-kit next to tokio-modbus, rmodbus, modbus-core and modbus: I/O model, no_std, dependencies, RTU over TCP, and how they were tested together."
+description = "A tokio-modbus alternative? modbus-kit next to tokio-modbus, rmodbus, modbus-core and modbus: I/O model, no_std, dependencies, TLS, RTU over TCP, and how they were tested together."
 weight = 70
 +++
 
 Other Rust Modbus crates are good at what they set out to do. This page says where
-modbus-kit differs, as read on 2026-12-05 for the versions named.
+modbus-kit differs, as read in December 2026 for the versions named.
 
-| | modbus-kit 0.2 | tokio-modbus 0.17 | rmodbus 0.13 | modbus-core 0.2 |
+| | modbus-kit 0.3 | tokio-modbus 0.17 | rmodbus 0.13 | modbus-core 0.2 |
 |---|---|---|---|---|
 | I/O | sans-I/O core, blocking clients and server | async on tokio, sync wrapper | none (frames) | none (codec) |
 | `no_std` without allocator | yes | no | yes | yes |
 | Client | yes, with request/reply matching | yes | frame builder and parser | codec only |
 | Server | `Handler` + `Memory` | service trait | context store | codec only |
+| Modbus/TCP Security (TLS) | client and server over your stream, tested with mutual TLS and a role certificate | async client over your stream (`attach`) | not applicable (frames) | not applicable (codec) |
 | Required dependencies | none | tokio, bytes, byteorder, crc, log, thiserror, async-trait | ieee754 (others optional) | byteorder |
 
 tokio-modbus is community-maintained since November 2026, after a pause for lack of
