@@ -25,7 +25,7 @@ dark_theme = "ayu-dark"
 [extra]
 repository = "https://github.com/hupe1980/modbus-kit"
 crate_name = "modbus-kit"
-version = "0.3.0"
+version = "0.3.1"
 crates_io = "https://crates.io/crates/modbus-kit"
 docs_rs = "https://docs.rs/modbus-kit"
 license = "MIT OR Apache-2.0"

@@ -143,7 +143,8 @@ impl From<u8> for FunctionCode {
 #[derive(Clone, Copy, Debug)]
 #[non_exhaustive]
 pub enum Exception {
-    /// 01: the function is not supported (also: refused by authorization).
+    /// 01: the function is not supported, or (Modbus/TCP Security) the client's role may
+    /// not make this request, reads included.
     IllegalFunction,
     /// 02: the address, or address + quantity, is outside the device's data.
     IllegalDataAddress,

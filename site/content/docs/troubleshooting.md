@@ -62,7 +62,9 @@ The device has no such register, or the range runs past its map.
 ## Exception 01, illegal function
 
 The device does not support that function: often 23 (read/write), 22 (mask write) or 15
-and 16 on devices that only accept single writes (05, 06).
+and 16 on devices that only accept single writes (05, 06). Over Modbus/TCP Security (TLS)
+it can also mean your certificate's role may not do this, reads included: check the role
+before asking for a broader one.
 
 ## Values look wrong
 

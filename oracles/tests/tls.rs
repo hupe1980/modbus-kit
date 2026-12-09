@@ -16,12 +16,13 @@ use rcgen::{
     KeyPair, KeyUsagePurpose,
 };
 use rustls::client::danger::HandshakeSignatureValid;
+use rustls::crypto::{CryptoProvider, aws_lc_rs};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, UnixTime};
 use rustls::server::WebPkiClientVerifier;
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::{
     ClientConfig, ClientConnection, DigitallySignedStruct, DistinguishedName, RootCertStore, ServerConfig,
-    ServerConnection, SignatureScheme, StreamOwned,
+    ServerConnection, SignatureScheme, StreamOwned, SupportedCipherSuite,
 };
 
 type Mem = Memory<0, 0, 100, 0>;
@@ -123,20 +124,42 @@ impl ClientCertVerifier for RoleVerifier {
     }
 }
 
-fn server_config(pki: &Pki, roles: &Arc<Mutex<Vec<String>>>) -> Arc<ServerConfig> {
-    let inner = WebPkiClientVerifier::builder(roots(pki)).build().unwrap();
+/// aws-lc-rs with every suite, or only `suite` (and only its TLS version).
+fn provider(
+    suite: Option<SupportedCipherSuite>,
+) -> (Arc<CryptoProvider>, Vec<&'static rustls::SupportedProtocolVersion>) {
+    let all = aws_lc_rs::default_provider();
+    match suite {
+        None => (Arc::new(all), rustls::ALL_VERSIONS.to_vec()),
+        Some(suite) => {
+            (Arc::new(CryptoProvider { cipher_suites: vec![suite], ..all }), vec![suite.version()])
+        }
+    }
+}
+
+fn server_config(
+    pki: &Pki,
+    roles: &Arc<Mutex<Vec<String>>>,
+    suite: Option<SupportedCipherSuite>,
+) -> Arc<ServerConfig> {
+    let (provider, versions) = provider(suite);
+    let inner =
+        WebPkiClientVerifier::builder_with_provider(roots(pki), Arc::clone(&provider)).build().unwrap();
     let verifier = Arc::new(RoleVerifier { inner, roles: Arc::clone(roles) });
     let (chain, key) = (pki.server.0.clone(), pki.server.1.clone_key());
-    Arc::new(
-        ServerConfig::builder().with_client_cert_verifier(verifier).with_single_cert(chain, key).unwrap(),
-    )
+    let config = ServerConfig::builder_with_provider(provider).with_protocol_versions(&versions).unwrap();
+    Arc::new(config.with_client_cert_verifier(verifier).with_single_cert(chain, key).unwrap())
 }
 
 /// A modbus-kit device over TLS: `serve_with` wraps each connection; the handshake runs
 /// as the connection reads, under the idle timeout.
-fn tls_device(pki: &Pki, idle: Duration) -> (SocketAddr, Arc<Mutex<Vec<String>>>) {
+fn tls_device(
+    pki: &Pki,
+    idle: Duration,
+    suite: Option<SupportedCipherSuite>,
+) -> (SocketAddr, Arc<Mutex<Vec<String>>>) {
     let roles = Arc::new(Mutex::new(Vec::new()));
-    let config = server_config(pki, &roles);
+    let config = server_config(pki, &roles, suite);
     let server = TcpServer::bind("127.0.0.1:0").unwrap().with_idle_timeout(idle);
     let addr = server.local_addr().unwrap();
     let mut memory = Mem::new();
@@ -152,19 +175,29 @@ fn tls_device(pki: &Pki, idle: Duration) -> (SocketAddr, Arc<Mutex<Vec<String>>>
 }
 
 /// The controller's opener: a socket that times out its reads, wrapped in TLS. The client
-/// calls it again after the connection is lost.
+/// calls it again after the connection is lost. With `suite`: only that suite, and records
+/// of at most 512 bytes, as for a constrained Secure SunSpec device.
 fn tls_opener(
     pki: &Pki,
     addr: SocketAddr,
     with_certificate: bool,
+    suite: Option<SupportedCipherSuite>,
 ) -> impl FnMut() -> io::Result<StreamOwned<ClientConnection, TcpStream>> + Send + 'static {
-    let builder = ClientConfig::builder().with_root_certificates(roots(pki));
-    let config = Arc::new(if with_certificate {
+    let (provider, versions) = provider(suite);
+    let builder = ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&versions)
+        .unwrap()
+        .with_root_certificates(roots(pki));
+    let mut config = if with_certificate {
         let (chain, key) = (pki.client.0.clone(), pki.client.1.clone_key());
         builder.with_client_auth_cert(chain, key).unwrap()
     } else {
         builder.with_no_client_auth()
-    });
+    };
+    if suite.is_some() {
+        config.max_fragment_size = Some(512);
+    }
+    let config = Arc::new(config);
     move || {
         let tcp = TcpStream::connect(addr)?;
         tcp.set_nodelay(true)?;
@@ -178,8 +211,8 @@ fn tls_opener(
 #[test]
 fn a_controller_with_a_role_certificate_reads_and_writes_over_mutual_tls() {
     let pki = pki("Operator");
-    let (addr, roles) = tls_device(&pki, Duration::from_secs(60));
-    let mut client = TcpClient::connect_with(tls_opener(&pki, addr, true), 1).unwrap();
+    let (addr, roles) = tls_device(&pki, Duration::from_secs(60), None);
+    let mut client = TcpClient::connect_with(tls_opener(&pki, addr, true, None), 1).unwrap();
 
     assert_eq!(client.read_holding_registers(0, 2).unwrap()[..], [230, 50]);
     client.write_single_register(5, 1000).unwrap();
@@ -201,8 +234,8 @@ fn a_controller_with_a_role_certificate_reads_and_writes_over_mutual_tls() {
 #[test]
 fn a_controller_without_a_certificate_is_refused() {
     let pki = pki("Operator");
-    let (addr, roles) = tls_device(&pki, Duration::from_secs(60));
-    let mut client = TcpClient::connect_with(tls_opener(&pki, addr, false), 1).unwrap();
+    let (addr, roles) = tls_device(&pki, Duration::from_secs(60), None);
+    let mut client = TcpClient::connect_with(tls_opener(&pki, addr, false, None), 1).unwrap();
     assert!(matches!(client.read_holding_registers(0, 1), Err(Error::Io(_))));
     assert!(roles.lock().unwrap().is_empty());
 }
@@ -210,11 +243,11 @@ fn a_controller_without_a_certificate_is_refused() {
 #[test]
 fn a_peer_that_never_completes_the_handshake_is_closed_at_the_idle_timeout() {
     let pki = pki("Operator");
-    let (addr, _) = tls_device(&pki, Duration::from_millis(300));
+    let (addr, _) = tls_device(&pki, Duration::from_millis(300), None);
     let mut stalled = TcpStream::connect(addr).unwrap();
     stalled.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
     let started = Instant::now();
-    let mut client = TcpClient::connect_with(tls_opener(&pki, addr, true), 1).unwrap();
+    let mut client = TcpClient::connect_with(tls_opener(&pki, addr, true, None), 1).unwrap();
     assert_eq!(client.read_holding_registers(0, 1).unwrap()[..], [230], "others are served meanwhile");
     assert_eq!(stalled.read(&mut [0; 16]).unwrap_or(0), 0, "closed");
     assert!(started.elapsed() < Duration::from_secs(1), "{:?}", started.elapsed());
@@ -223,7 +256,7 @@ fn a_peer_that_never_completes_the_handshake_is_closed_at_the_idle_timeout() {
 #[test]
 fn a_silent_tls_device_times_out_within_the_timeout_and_one_read_timeout() {
     let pki = pki("Operator");
-    let config = server_config(&pki, &Arc::new(Mutex::new(Vec::new())));
+    let config = server_config(&pki, &Arc::new(Mutex::new(Vec::new())), None);
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     thread::spawn(move || {
@@ -232,11 +265,30 @@ fn a_silent_tls_device_times_out_within_the_timeout_and_one_read_timeout() {
         let _ = tls.read(&mut [0; 64]); // handshake and the request, never an answer
         thread::sleep(Duration::from_secs(3));
     });
-    let mut client = TcpClient::connect_with(tls_opener(&pki, addr, true), 1)
+    let mut client = TcpClient::connect_with(tls_opener(&pki, addr, true, None), 1)
         .unwrap()
         .with_timeout(Duration::from_millis(300));
     let started = Instant::now();
     assert!(matches!(client.read_holding_registers(0, 1), Err(Error::Timeout { discarded: None })));
     let took = started.elapsed();
     assert!(took < Duration::from_millis(450), "{took:?}");
+}
+
+#[test]
+fn the_suites_a_secure_sunspec_device_offers_rustls_work_with_512_byte_records() {
+    // Secure SunSpec §3.1: an ECDSA device certificate (rcgen's default key) and the GCM
+    // suites; rustls has no CCM suite and does not negotiate the maximum fragment length,
+    // so the controller caps the records it sends instead.
+    let pki = pki("GridServiceSunSpec");
+    for suite in [
+        aws_lc_rs::cipher_suite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+        aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256,
+    ] {
+        let (addr, roles) = tls_device(&pki, Duration::from_secs(60), Some(suite));
+        let mut client = TcpClient::connect_with(tls_opener(&pki, addr, true, Some(suite)), 1).unwrap();
+        client.write_multiple_registers(0, &[7; 100]).unwrap();
+        assert_eq!(client.read_holding_registers(0, 100).unwrap()[..], [7; 100]);
+        assert_eq!(client.get_ref().conn.negotiated_cipher_suite(), Some(suite), "{suite:?}");
+        assert_eq!(roles.lock().unwrap().as_slice(), ["GridServiceSunSpec"]);
+    }
 }

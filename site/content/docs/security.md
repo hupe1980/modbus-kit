@@ -72,6 +72,15 @@ require a role). The handler sees requests, not peers: **per-request authorizati
 role is not provided**. A resumed TLS session sends no certificate, so keep the role with
 the session.
 
+**Secure SunSpec devices** use an ECDSA certificate and offer TLS 1.2
+`ECDHE_ECDSA_WITH_AES_128_GCM_SHA256` or `…_AES_128_CCM_8` (TLS 1.3: `AES_128_GCM_SHA256`,
+`AES_128_CCM_SHA256`). rustls speaks the GCM suites; for CCM use OpenSSL (native-tls).
+rustls does not negotiate the maximum fragment length a constrained device may ask for;
+`config.max_fragment_size = Some(512)` keeps the records it sends at 512 bytes.
+
+**Exception 01 can be a refusal**: a device that authorizes by role answers 01 to a
+request the role may not make, reads included, and says nothing more.
+
 The complete rustls example, with a CA, both certificates and a refused peer, runs as a
 test: [oracles/tests/tls.rs](https://github.com/hupe1980/modbus-kit/blob/main/oracles/tests/tls.rs).
 

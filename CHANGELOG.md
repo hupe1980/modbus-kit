@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.1 (2026-12-09)
+
+Docs, with tests for what they claim:
+
+- Security guide: the TLS suites rustls can use against a Secure SunSpec device (ECDSA
+  certificate, GCM; CCM needs OpenSSL) and `max_fragment_size` for 512-byte records,
+  negotiated in `oracles/tests/tls.rs`.
+- Exception 01 over Modbus/TCP Security can be a refusal for the client's role, reads
+  included: troubleshooting, the exception table and `Exception::IllegalFunction`.
+
 ## 0.3.0 (2026-12-09)
 
 Modbus/TCP Security (TLS, port 802) over a stream you build; still no dependency.

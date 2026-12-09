@@ -82,7 +82,7 @@ an exception code:
 
 | Code | Name | Usually means |
 |---|---|---|
-| 01 | illegal function | the device does not support this function |
+| 01 | illegal function | the device does not support this function, or (over TLS) your role may not |
 | 02 | illegal data address | the address, or address + count, is not in its map |
 | 03 | illegal data value | a count or value is out of range |
 | 04 | server device failure | the device failed while handling the request |
