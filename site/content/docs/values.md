@@ -1,7 +1,10 @@
 +++
 title = "Register values"
-description = "32- and 64-bit integers and floats across registers in the vendor's word order, scale factors, and text from registers."
+description = "Decode 32- and 64-bit integers and floats from Modbus registers in any word order (ABCD, CDAB, BADC, DCBA), apply scale factors, read text."
 weight = 40
+
+[extra]
+seo_title = "Modbus floats and word order (ABCD, CDAB) in Rust"
 +++
 
 ## Word order
@@ -23,16 +26,16 @@ the order is the device's choice. `WordOrder` names all four in use, after the b
 use modbus_kit::WordOrder;
 
 let regs = meter.read_holding_registers(40_000, 2)?;
-let power = WordOrder::Cdab.f32(&regs);         // Option<f32>: None if regs.len() != 2
+let power = WordOrder::Cdab.f32(&regs);         // Option<f32>: None for fewer than 2
 let energy = WordOrder::Abcd.u64(&meter.read_input_registers(30_513, 4)?);
 let regs = WordOrder::Abcd.encode_i32(-1500);   // [u16; 2] to write
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 {% </rust> %}
 
-The functions return `None` for the wrong number of registers, never a value from half
-of one. When a manual says nothing, try `Abcd` first; the Modbus specification itself is
-big-endian.
+The functions use the first registers of the slice and return `None` when there are too
+few, never a value from half of one. When a manual says nothing, try `Abcd` first: the
+Modbus specification itself is big-endian.
 
 ## Scale factors
 

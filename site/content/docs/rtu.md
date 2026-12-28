@@ -1,7 +1,10 @@
 +++
 title = "Serial lines (RTU)"
-description = "Modbus RTU over RS-485 and through serial gateways: ports, timing, broadcast, and how replies are found on a noisy line."
+description = "Modbus RTU in Rust over RS-485, USB adapters and serial gateways: ports, timing, broadcast, local echo, DE/RE direction and tracing."
 weight = 20
+
+[extra]
+seo_title = "Modbus RTU in Rust over RS-485 and serial gateways"
 +++
 
 ## Open a port
@@ -32,6 +35,10 @@ bus.unit(18).write_single_register(4, 230)?;
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 {% </rust> %}
+
+A USB adapter can be unplugged. `RtuClient::open_with(|| open_port(), 9600)` opens the port
+itself and, after an I/O error, closes it and opens it again before the next request. A
+silent device never causes that.
 
 There is no default unit on a serial line: every call names the device with `.unit(n)`.
 Addresses 1–247 are devices; 248–255 are reserved and `unit(0)` waits for an answer no
@@ -66,8 +73,10 @@ therefore does **not** split frames by timing. It finds the reply by its content
 expected unit and function, the length that the function and byte count imply, and the
 CRC. A leading `0x00` some adapters produce, a cut frame, noise, or a byte count that
 contradicts the request are skipped one byte at a time until a frame with a correct CRC
-appears, so a genuine reply right behind garbage is still found. Only replies to user-defined function
-codes, whose length nothing in the frame announces, end on a silence of t3.5.
+appears, so a genuine reply right behind garbage is still found. Only replies to
+user-defined function codes, whose length nothing in the frame announces, end on a
+silence of t3.5; replies to the standard functions this crate does not type (07, 08, 11,
+12, 17, 20, 21, 24) are found by content too.
 
 ## Serial gateways
 
@@ -77,7 +86,8 @@ Gateways come in two kinds:
   the line. Use `TcpClient` and set the unit to the serial device's address.
 - **Transparent gateways** (also "RTU over TCP" or "raw TCP server") pass bytes through.
   Use `RtuClient::over_tcp("192.168.1.20:4001")`. Like `TcpClient`, it reconnects
-  before the next request after the connection fails, and never repeats a request.
+  before the next request after the connection failed, was closed by the gateway or went
+  dead, and never repeats a request.
 
 If a gateway answers nothing, it is usually the other kind.
 
@@ -123,6 +133,25 @@ impl<P: Write, F: FnMut(bool)> Write for Rs485<P, F> {
 {% </rust> %}
 
 `RtuClient` flushes after every frame, so the line is released before the reply comes.
+
+## Adapters that echo
+
+Some RS-485 adapters hear their own transmission, so every request comes back before the
+answer. The specification's answer to a single write (05, 06) or a mask write (22) *is* the
+request repeated: with such an adapter **a write to a device that is not there looks
+successful**. Reads show it: they time out with "the adapter echoes requests". Then add
+`with_local_echo()`:
+
+{% <rust> %}
+```rust,no_run
+# let port = std::fs::File::open("/dev/null")?;
+let mut bus = modbus_kit::RtuClient::new(port, 9600).with_local_echo();
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+{% </rust> %}
+
+It takes the echo of each request off the line and accepts only what follows. On an
+adapter that does not echo, every request then times out, so a wrong setting shows at once.
 
 ## See the bytes
 

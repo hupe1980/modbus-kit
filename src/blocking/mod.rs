@@ -1,7 +1,7 @@
 //! Blocking I/O over `std`, with no dependency: [`TcpClient`] for Modbus TCP (plain or
 //! over a TLS stream you build) and [`RtuClient`] for a serial port (or RTU over TCP) add
-//! timeouts, reconnection and line timing to the sans-I/O [`Client`]; [`TcpServer`] serves
-//! a [`Handler`] on a socket.
+//! timeouts, reconnection and line timing to the sans-I/O [`Client`]; [`TcpServer`] and
+//! [`RtuServer`] serve a [`Handler`] on a socket or a serial port.
 //!
 //! [`Client`]: crate::client::Client
 //! [`Handler`]: crate::server::Handler
@@ -34,8 +34,9 @@ mod tcp;
 
 use core::any::Any;
 use core::fmt;
+use std::boxed::Box;
 use std::io::{self, Read, Write};
-use std::net::TcpStream;
+use std::net::{TcpStream, ToSocketAddrs};
 use std::thread;
 use std::time::{Duration, Instant};
 use std::vec::Vec;
@@ -48,7 +49,7 @@ use crate::unit::ByteSet;
 use crate::{Exception, InvalidRequest, MAX_ADU, ProtocolError, Request, Response, UnitId};
 
 pub use rtu::{Broadcast, RtuClient};
-pub use server::TcpServer;
+pub use server::{RtuServer, StopHandle, TcpServer};
 pub use tcp::TcpClient;
 
 /// Why a blocking request failed.
@@ -68,7 +69,8 @@ pub enum Error {
     Invalid(InvalidRequest),
     /// The answer breaks the protocol.
     Protocol(ProtocolError),
-    /// The connection or port failed. A [`TcpClient`] reconnects before its next request.
+    /// The connection or port failed. A client that can open it again does so before its
+    /// next request; one that cannot answers [`io::ErrorKind::NotConnected`] from then on.
     Io(io::Error),
 }
 
@@ -91,8 +93,10 @@ impl Error {
         }
     }
 
-    /// Whether asking again may succeed: a timeout, or a busy or gateway
-    /// exception. Nothing is retried for you.
+    /// Whether asking again may succeed: a timeout, or a busy or gateway exception. Nothing
+    /// is retried for you. After a timeout or exception 0B a *write* may have been carried
+    /// out all the same: repeat only what [`Request::is_read_only`], or a write that may
+    /// run twice.
     pub const fn is_retryable(&self) -> bool {
         match self {
             Self::Exception(e) => e.is_retryable(),
@@ -533,11 +537,11 @@ impl<P: Read + Write> Transport for Port<P> {
     }
 }
 
-/// Connect to the first address that answers within 3 s, with Nagle off.
-pub(crate) fn tcp_open(addrs: &[std::net::SocketAddr]) -> io::Result<TcpStream> {
+/// Resolve `addr` and connect to the first address that answers within 3 s, Nagle off.
+pub(crate) fn tcp_open(addr: &str) -> io::Result<TcpStream> {
     let mut last = io::Error::new(io::ErrorKind::InvalidInput, "no address to connect to");
-    for addr in addrs {
-        match TcpStream::connect_timeout(addr, Duration::from_secs(3)) {
+    for addr in addr.to_socket_addrs()? {
+        match TcpStream::connect_timeout(&addr, Duration::from_secs(3)) {
             Ok(stream) => {
                 stream.set_nodelay(true)?;
                 return Ok(stream);
@@ -550,6 +554,82 @@ pub(crate) fn tcp_open(addrs: &[std::net::SocketAddr]) -> io::Result<TcpStream> 
 
 fn silent(e: &io::Error) -> bool {
     matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted)
+}
+
+/// Opens the stream or port again after it was lost.
+type Opener<S> = Box<dyn FnMut() -> io::Result<S> + Send>;
+
+/// Timeouts in a row without a single byte after which a TCP path counts as dead (a NAT
+/// entry expired, a device gone without a word): the operating system itself keeps such a
+/// connection for many minutes.
+const SILENT_LIMIT: u8 = 3;
+
+/// A client's stream over its lifetime: open, or closed until the next request.
+pub(crate) struct Session<S> {
+    /// `None` while closed. A lost stream is dropped at once: many devices accept one
+    /// connection, and a serial port is held exclusively, so the old one has to be gone
+    /// before the next is opened.
+    stream: Option<S>,
+    open: Option<Opener<S>>,
+    /// Whether silence can mean a dead path: true for TCP, false on a serial port, where
+    /// it means an absent device (and opening the port may reset the others).
+    silence_counts: bool,
+    silent: u8,
+}
+
+impl<S> Session<S> {
+    pub(crate) fn new(stream: S, open: Option<Opener<S>>, silence_counts: bool) -> Self {
+        Self { stream: Some(stream), open, silence_counts, silent: 0 }
+    }
+
+    /// The stream, opened again if it was lost; whether it is a new one.
+    fn ready(&mut self) -> io::Result<(&mut S, bool)> {
+        let mut fresh = false;
+        if self.stream.is_none() {
+            let Some(open) = self.open.as_mut() else {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotConnected,
+                    "connection lost; a client made from a stream or port cannot reopen it",
+                ));
+            };
+            self.stream = Some(open()?);
+            self.silent = 0;
+            fresh = true;
+        }
+        self.stream.as_mut().map(|s| (s, fresh)).ok_or_else(|| io::ErrorKind::NotConnected.into())
+    }
+
+    /// Close, if it can be opened again.
+    fn close(&mut self) -> io::Result<()> {
+        if self.open.is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "a client made from a stream or port cannot reopen it",
+            ));
+        }
+        self.stream = None;
+        Ok(())
+    }
+
+    /// Learn from an exchange whether the stream is still good.
+    fn observe(&mut self, result: &Result<Option<Response<'_>>, Error>) {
+        match result {
+            Err(e) if e.loses_connection() => {
+                // A serial port handed over stays in use: an error may pass.
+                if self.open.is_some() || self.silence_counts {
+                    self.stream = None;
+                }
+            }
+            Err(Error::Timeout { discarded: None }) if self.silence_counts && self.open.is_some() => {
+                self.silent += 1;
+                if self.silent >= SILENT_LIMIT {
+                    self.stream = None;
+                }
+            }
+            Err(Error::Invalid(_)) | Ok(None) => {} // nothing learnt: not sent, or a broadcast
+            _ => self.silent = 0,
+        }
+    }
 }
 
 /// Serial line state.
@@ -566,6 +646,30 @@ struct Line {
 }
 
 const BUF: usize = 2 * MAX_ADU;
+
+/// Notices when the first bytes to arrive are the request itself, so that a timeout can
+/// say the adapter echoes.
+struct EchoWatch<'f> {
+    sent: &'f [u8],
+    seen: usize,
+}
+
+impl EchoWatch<'_> {
+    fn watch(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            if self.complete() {
+                return;
+            }
+            // Something else came first: start over, as after a stray byte.
+            let at = if self.sent.get(self.seen) == Some(&b) { self.seen + 1 } else { 0 };
+            self.seen = if at == 0 && self.sent.first() == Some(&b) { 1 } else { at };
+        }
+    }
+
+    fn complete(&self) -> bool {
+        self.seen == self.sent.len()
+    }
+}
 
 /// The exchange loop shared by the blocking clients.
 #[derive(Debug)]
@@ -588,6 +692,52 @@ impl Engine {
         let gap = timing.t3_5.max(Duration::from_millis(20));
         let line = Line { timing, gap, last_rx: None, quiet_until: None, dirty: true };
         Self { client, buf: [0; BUF], have: 0, pending: 0, timeout, trace: None, line: Some(line) }
+    }
+
+    pub(crate) fn set_local_echo(&mut self) {
+        self.client = self.client.clone().with_local_echo();
+    }
+
+    /// Whether the peer has closed `tcp`, seen without waiting. Bytes found on the way are
+    /// answers nobody waits for any more; they are matched (and dropped) as usual.
+    pub(crate) fn peer_closed(&mut self, tcp: &mut TcpStream) -> bool {
+        self.consume(self.pending);
+        self.pending = 0;
+        if tcp.set_nonblocking(true).is_err() {
+            return true;
+        }
+        let mut closed = false;
+        for _ in 0..16 {
+            if self.have == BUF {
+                self.have = 0;
+            }
+            match tcp.read(self.buf.get_mut(self.have..).unwrap_or_default()) {
+                Ok(0) => closed = true,
+                Ok(n) => {
+                    self.received(n);
+                    while let Received::Discarded { consumed, .. } =
+                        self.client.receive(self.buf.get(..self.have).unwrap_or_default())
+                    {
+                        self.consume(consumed);
+                    }
+                    continue;
+                }
+                Err(e) => closed = !silent(&e),
+            }
+            break;
+        }
+        closed || tcp.set_nonblocking(false).is_err()
+    }
+
+    /// `n` bytes were read behind those already buffered.
+    fn received(&mut self, n: usize) {
+        if let Some(trace) = self.trace {
+            trace(Direction::Received, self.buf.get(self.have..self.have + n).unwrap_or_default());
+        }
+        self.have += n;
+        if let Some(line) = &mut self.line {
+            line.last_rx = Some(Instant::now());
+        }
     }
 
     pub(crate) fn set_turnaround(&mut self, turnaround: Duration) {
@@ -661,13 +811,7 @@ impl Engine {
         let free = self.buf.get_mut(self.have..).unwrap_or_default();
         match io.recv(free, deadline) {
             Ok(Recv::Bytes(n)) => {
-                if let Some(trace) = self.trace {
-                    trace(Direction::Received, self.buf.get(self.have..self.have + n).unwrap_or_default());
-                }
-                self.have += n;
-                if let Some(line) = &mut self.line {
-                    line.last_rx = Some(Instant::now());
-                }
+                self.received(n);
                 Ok(false)
             }
             Ok(Recv::Silence) => Ok(self
@@ -715,12 +859,14 @@ impl Engine {
         if !self.client.is_waiting() {
             if let Some(line) = &mut self.line {
                 line.quiet_until = Some(Instant::now() + line.timing.turnaround);
+                line.dirty = true; // an adapter that echoes delivers the broadcast itself
             }
             return Ok(None);
         }
         let deadline = Instant::now() + self.timeout;
         let mut quiet = false;
         let mut discarded = None;
+        let mut echo = EchoWatch { sent: frame, seen: 0 };
         let consumed = loop {
             let buf = self.buf.get(..self.have).unwrap_or_default();
             let received = if quiet { self.client.idle(buf) } else { self.client.receive(buf) };
@@ -764,9 +910,16 @@ impl Engine {
             }
             if Instant::now() >= deadline {
                 self.fail();
+                if self.line.is_some() && echo.complete() {
+                    discarded = Some(Discard::Echo);
+                } else if discarded.is_none() && self.have > 0 {
+                    discarded = Some(Discard::Incomplete);
+                }
                 return Err(Error::Timeout { discarded });
             }
+            let had = self.have;
             quiet = self.read_more(io, deadline)?;
+            echo.watch(self.buf.get(had..self.have).unwrap_or_default());
         };
         self.pending = consumed;
         let pdu = match self.line {

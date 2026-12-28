@@ -2,6 +2,7 @@
 //! pcap (raw IPv4/TCP, port 502 for Modbus TCP, 5020 decoded as RTU over TCP) and dissected
 //! by tshark; its fields must agree with ours and nothing may be malformed. Skipped when
 //! tshark is not installed.
+#![forbid(unsafe_code)]
 
 #[path = "../../tests/support/mod.rs"]
 mod support;

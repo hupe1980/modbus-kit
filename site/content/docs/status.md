@@ -1,40 +1,41 @@
 +++
-title = "Status"
-description = "What modbus-kit implements, what it was tested against, and what it does not do."
+title = "Supported features"
+description = "Framings, function codes, client, server and value types modbus-kit supports, what it was tested against, and what it leaves to other crates."
 weight = 80
+
+[extra]
+seo_title = "Supported Modbus functions and transports"
 +++
 
-modbus-kit is **experimental**: the protocol is complete for the functions below, the API
-may still change before 1.0.
+modbus-kit is **experimental**: the API may change before 1.0.
 
-## Implemented
+## Protocol
 
 | | |
 |---|---|
 | Framings | Modbus TCP, RTU, RTU over TCP |
 | Typed functions | 01 read coils, 02 read discrete inputs, 03 read holding registers, 04 read input registers, 05 write single coil, 06 write single register, 15 write multiple coils, 16 write multiple registers, 22 mask write register, 23 read/write multiple registers, 43/14 read device identification |
-| Other codes | sent and served raw (`Request::custom`, `Handler::custom`); on RTU their reply ends on a silence of t3.5 |
+| Other codes | sent and served raw (`Request::custom`, `Handler::custom`); on RTU the reply to a user-defined code ends on a silence of t3.5 |
 | Client | sans-I/O state machine; blocking `TcpClient` and `RtuClient` |
-| Server | sans-I/O state machine, `Handler`, `Memory`; blocking `TcpServer` |
+| Server | sans-I/O state machine, `Handler`, `Memory`, authorization per request; blocking `TcpServer` and `RtuServer` |
 | Values | `WordOrder` for 32- and 64-bit integers and floats, text |
 
 ## Tested against
 
 - Every example in the Modbus application protocol specification, byte for byte.
-- tokio-modbus 0.17 as client and as server, over TCP and RTU over TCP.
+- Eight other implementations as client and as server, and evcc over TLS: see
+  [Interoperability](@/docs/interop.md).
 - rmodbus 0.13 and modbus-core 0.2, encodings compared byte for byte.
 - Wireshark's dissector (`tshark`), field by field.
 - Fuzzing of every decoder and both state machines.
 
-Tested with simulators, not yet on real hardware: reports from real devices are
-welcome as issues.
+All of it is software: no real hardware is part of the tests.
 
-## Not implemented
+## Outside the crate
 
-- Modbus ASCII.
-- Authorization by certificate role inside `TcpServer` (Modbus/TCP Security itself is
-  supported by bringing a TLS stream; see [Security](@/docs/security.md)).
-- Typed serial-line diagnostics (07, 08, 11, 12, 17), file records (20, 21) and FIFO
-  (24); use `Request::custom`.
-- An async client in the crate; see [Async and firmware](@/docs/async-and-embedded.md)
-  for the forty-line adapter.
+| | Instead |
+|---|---|
+| Modbus ASCII | not supported |
+| TLS, certificates and roles | your TLS stream and your rule: [Security](@/docs/security.md) |
+| Diagnostics (07, 08, 11, 12, 17), file records (20, 21), FIFO (24) | raw, with `Request::custom` |
+| An async client | a forty-line adapter: [Async and firmware](@/docs/async-and-embedded.md) |

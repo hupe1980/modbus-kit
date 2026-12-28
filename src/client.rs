@@ -45,6 +45,15 @@ struct Outstanding {
     transaction: u16,
     unit: UnitId,
     expect: Expect,
+    /// The frame sent, while its local echo is still to come.
+    echo: Option<Echo>,
+}
+
+/// A sent RTU frame, told by its length and checksum.
+#[derive(Clone, Copy, Debug)]
+struct Echo {
+    len: usize,
+    crc: [u8; 2],
 }
 
 /// A Modbus client's protocol state. See the [module documentation](self).
@@ -52,29 +61,42 @@ struct Outstanding {
 pub struct Client {
     framing: Framing,
     next: u16,
+    local_echo: bool,
     waiting: Option<Outstanding>,
 }
 
 impl Client {
     /// A Modbus TCP client. Unit 0 is an ordinary unit on TCP, not a broadcast.
     pub const fn tcp() -> Self {
-        Self { framing: Framing::Tcp, next: 0, waiting: None }
+        Self { framing: Framing::Tcp, next: 0, local_echo: false, waiting: None }
     }
 
     /// A Modbus RTU client for a serial line. Unit 0 broadcasts a write; nothing is awaited.
     pub const fn rtu() -> Self {
-        Self { framing: Framing::Rtu, next: 0, waiting: None }
+        Self { framing: Framing::Rtu, next: 0, local_echo: false, waiting: None }
     }
 
     /// RTU framing over a TCP connection (a serial gateway in transparent mode).
     pub const fn rtu_over_tcp() -> Self {
-        Self { framing: Framing::RtuOverTcp, next: 0, waiting: None }
+        Self { framing: Framing::RtuOverTcp, next: 0, local_echo: false, waiting: None }
     }
 
     /// Start transaction ids at `id` instead of 0 (TCP).
     #[must_use]
     pub const fn with_first_transaction(mut self, id: u16) -> Self {
         self.next = id;
+        self
+    }
+
+    /// The RS-485 adapter hears its own transmission (RTU): the frame sent comes back
+    /// first and is reported as [`Discard::Echo`]; only what follows can be the answer.
+    ///
+    /// Without this, the echo of a single write (05, 06) or a mask write (22) passes for
+    /// the answer, because the specification's reply repeats the request: a write to a
+    /// device that is not there looks successful.
+    #[must_use]
+    pub const fn with_local_echo(mut self) -> Self {
+        self.local_echo = true;
         self
     }
 
@@ -116,7 +138,9 @@ impl Client {
             self.next = self.next.wrapping_add(1);
         }
         if !broadcast {
-            self.waiting = Some(Outstanding { transaction, unit, expect: Expect::of(request) });
+            let crc = out.get(..len).and_then(<[u8]>::last_chunk::<2>);
+            let echo = crc.filter(|_| serial && self.local_echo).map(|&crc| Echo { len, crc });
+            self.waiting = Some(Outstanding { transaction, unit, expect: Expect::of(request), echo });
         }
         Ok(len)
     }
@@ -132,9 +156,9 @@ impl Client {
     }
 
     /// The line has been quiet for at least 3.5 characters (RTU): whatever is buffered is
-    /// all there is. Completes a reply to a custom function (whose length only silence
-    /// tells) and, on a serial line, clears a partial frame that will never complete. Over
-    /// TCP a pause is the network, so a partial frame of known length keeps waiting. On
+    /// all there is. Completes a reply to a user-defined function (whose length only
+    /// silence tells) and, on a serial line, clears a partial frame that will never
+    /// complete. Over TCP a pause is the network, so a partial frame keeps waiting. On
     /// Modbus TCP the same as [`Self::receive`].
     pub fn idle<'b>(&mut self, buf: &'b [u8]) -> Received<'b> {
         let received = self.receive(buf);
@@ -150,7 +174,11 @@ impl Client {
         if self.framing == Framing::RtuOverTcp && !matches!(waiting.expect, Expect::Custom { .. }) {
             return received;
         }
-        let Some((unit, pdu)) = rtu::parts(buf).filter(|_| rtu::intact(buf)) else {
+        let frame = rtu::parts(buf).filter(|_| rtu::intact(buf) && waiting.echo.is_none());
+        let Some((unit, pdu)) = frame else {
+            if self.framing == Framing::RtuOverTcp {
+                return received;
+            }
             return Received::Discarded { why: Discard::Noise, consumed };
         };
         if unit != waiting.unit {
@@ -209,6 +237,16 @@ impl Client {
             return Received::Discarded { why: Discard::NotAwaiting, consumed: buf.len() };
         };
         let noise = Received::Discarded { why: Discard::Noise, consumed: 1 };
+        if let Some(echo) = waiting.echo {
+            let Some(frame) = buf.get(..echo.len) else {
+                return Received::NeedMore;
+            };
+            if !rtu::intact(frame) || !frame.ends_with(&echo.crc) {
+                return noise;
+            }
+            self.waiting = Some(Outstanding { echo: None, ..waiting });
+            return Received::Discarded { why: Discard::Echo, consumed: echo.len };
+        }
         if first != waiting.unit.0 {
             return noise;
         }
@@ -390,6 +428,12 @@ pub enum Discard {
     Noise,
     /// RTU: nothing is outstanding, so everything received is dropped.
     NotAwaiting,
+    /// RTU: the request itself, heard back from an RS-485 adapter that echoes
+    /// ([`Client::with_local_echo`]).
+    Echo,
+    /// The beginning of a frame whose rest never came. Reported by the blocking clients
+    /// when the timeout ends the wait.
+    Incomplete,
 }
 
 impl fmt::Display for Discard {
@@ -402,6 +446,8 @@ impl fmt::Display for Discard {
             Self::Crc => f.write_str("CRC mismatch"),
             Self::Noise => f.write_str("noise on the line"),
             Self::NotAwaiting => f.write_str("no request outstanding"),
+            Self::Echo => f.write_str("the adapter echoes requests (use with_local_echo)"),
+            Self::Incomplete => f.write_str("the reply was cut short"),
         }
     }
 }

@@ -251,7 +251,7 @@ fn rtu_a_late_reply_is_drained_before_the_next_request() {
     thread::sleep(Duration::from_millis(80)); // the late reply is now on the line
     let regs = bus.unit(17).read_holding_registers(0, 1).unwrap();
     assert_eq!(regs[0], 0xBBBB, "its own reply, not the late 0xAAAA");
-    assert!(bus.get_ref().queue.is_empty());
+    assert!(bus.get_ref().unwrap().queue.is_empty());
 }
 
 /// A serial port whose device answers every request with a corrupted CRC: a wrong baud
@@ -644,12 +644,13 @@ fn serve_with_a_refusing_wrap_frees_every_slot_and_serves_wrapped_streams() {
     let shared = Arc::clone(&device);
     let seen = AtomicUsize::new(0);
     thread::spawn(move || {
-        server.serve_with(&shared, move |tcp| {
+        let wrap = move |tcp| {
             if seen.fetch_add(1, Ordering::SeqCst) < 40 {
                 return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "no certificate"));
             }
             Ok(Wrapped(tcp))
-        })
+        };
+        server.serve_with(&shared, wrap, |_, _, _| true)
     });
     for _ in 0..40 {
         let mut peer = TcpStream::connect(addr).unwrap();

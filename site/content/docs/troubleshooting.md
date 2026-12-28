@@ -1,7 +1,10 @@
 +++
 title = "Troubleshooting"
-description = "Timeouts, exception 02, values shifted by one, garbage floats, CRC errors and refused connections: what each symptom usually means and how to fix it."
+description = "Modbus timeouts, exception 02, values shifted by one, garbage floats, CRC errors, refused connections: what each symptom means and how to fix it."
 weight = 75
+
+[extra]
+seo_title = "Modbus troubleshooting: timeouts, exception 02, CRC"
 +++
 
 Most Modbus problems are configuration, not code. Work from the symptom.
@@ -39,6 +42,10 @@ match err {
   default, 8N1 and 8N2 are common). A mismatch looks like silence or noise.
 - **RS-485 wiring.** A and B swapped (vendors disagree on the labels: try swapping),
   no 120 Ω termination at both ends of a long line, or no common ground.
+- **An RS-485 adapter that echoes.** "The adapter echoes requests": use
+  [`with_local_echo`](@/docs/rtu.md#adapters-that-echo).
+- **Cut short.** "The reply was cut short": a frame began and never ended, which points at
+  wiring, a gateway that splits frames, or too short a timeout.
 - **Too short a timeout.** The default is 1 s. Gateways and slow devices may need
   `with_timeout(Duration::from_secs(3))`.
 
@@ -85,9 +92,15 @@ taken for data; it only shows up as a retry-worthy error.
 ## Connection refused, reset or closed
 
 Many devices accept only one or two TCP connections at a time: close the vendor's own
-tool, or poll through one shared client. `TcpClient` opens a new connection before the
-next request after one failed; a request that failed is never repeated, so writes are not
-sent twice.
+tool, or poll through one shared client. `TcpClient` closes the old connection before it
+opens a new one, and does so before the next request when the last one failed, when the
+device closed the connection while it was idle, or after three requests in a row without a
+single byte back (a NAT or firewall that forgot the connection). It never repeats a
+request.
+
+**Retry reads, think about writes.** `error.is_retryable()` says that asking again may
+succeed. A write that timed out may still have been carried out: repeat it only if doing it
+twice is harmless (setting a value, not adding to one), or read back first.
 
 ## A late reply in the log
 

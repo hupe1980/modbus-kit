@@ -1,7 +1,10 @@
 +++
 title = "Async and firmware"
-description = "The sans-I/O core under tokio, embassy or bare metal: the client and server loops, timeouts, and builds without std or an allocator."
+description = "Run Modbus under tokio, embassy or bare metal with a sans-I/O core: the client loop, timeouts, and builds without std or an allocator."
 weight = 50
+
+[extra]
+seo_title = "Modbus with tokio, embassy or no_std Rust"
 +++
 
 ## Sans-I/O
@@ -56,7 +59,7 @@ second: Ok([1])
 ## Firmware
 
 ```toml
-modbus-kit = { version = "0.3", default-features = false }
+modbus-kit = { version = "0.4", default-features = false }
 ```
 
 Without `std` you get the whole core: requests and responses, TCP and RTU framing, the

@@ -171,3 +171,61 @@ fn tokio_modbus_345_a_typed_function_cannot_be_sent_as_custom() {
     let err = Request::custom(0x03, &[0x01, 0x52, 0x00, 0x01]).unwrap_err();
     assert!(err.to_string().contains("cannot be sent as a custom function"), "{err}");
 }
+
+/// Serve `bytes` as they arrive on a line; the frames answered.
+fn serve_line(server: &mut Server, bytes: &[u8]) -> Vec<Vec<u8>> {
+    let mut memory = Memory::<16, 16, 16, 16>::new();
+    let (mut rest, mut replies, mut out) = (bytes, Vec::new(), [0; MAX_ADU]);
+    loop {
+        let mut served = server.receive(rest, &mut memory, &mut out);
+        if served == modbus_kit::server::Served::NeedMore {
+            served = server.idle(rest, &mut memory, &mut out); // the client awaits its reply
+        }
+        rest = match served {
+            modbus_kit::server::Served::NeedMore => return replies,
+            modbus_kit::server::Served::Reply { consumed, len } => {
+                replies.push(out[..len].to_vec());
+                &rest[consumed..]
+            }
+            modbus_kit::server::Served::NoReply { consumed, .. } => &rest[consumed..],
+            other @ modbus_kit::server::Served::Broken { .. } => panic!("{other:?}"),
+        };
+    }
+}
+
+#[test]
+fn pymodbus_3191_a_stray_byte_before_an_rtu_request_does_not_lose_it() {
+    for address in 1..=247 {
+        let request = rtu_frame(address, &hex("03 00 00 00 01"));
+        for stray in [0x00, 0xFF, address] {
+            let mut bytes = vec![stray];
+            bytes.extend(&request);
+            let mut server = Server::rtu(address).unwrap();
+            let replies = serve_line(&mut server, &bytes);
+            assert_eq!(replies, [rtu_frame(address, &hex("03 02 00 00"))], "{stray:02x} before {address}");
+        }
+    }
+}
+
+#[test]
+fn pymodbus_3112_a_request_for_another_device_does_not_hide_the_next_one() {
+    let mut bytes = rtu_frame(2, &hex("10 00 01 00 02 04 00 0A 01 02"));
+    bytes.extend(rtu_frame(2, &hex("10 00 01 00 02"))); // the other device's reply
+    bytes.extend(rtu_frame(1, &hex("06 00 01 00 03")));
+    let replies = serve_line(&mut Server::rtu(1).unwrap(), &bytes);
+    assert_eq!(replies, [rtu_frame(1, &hex("06 00 01 00 03"))]);
+}
+
+#[test]
+fn nanomodbus_cve_2026_54410_an_mbap_length_past_the_limit_breaks_the_stream() {
+    for length in [0u16, 1, 255, 256, 0xFFFF] {
+        let mut frame = hex("00 01 00 00 00 00 01");
+        frame[4..6].copy_from_slice(&length.to_be_bytes());
+        frame.resize(MAX_ADU, 0x03);
+        let served = Server::tcp().receive(&frame, &mut Memory::<1, 1, 1, 1>::new(), &mut [0; MAX_ADU]);
+        assert!(matches!(served, modbus_kit::server::Served::Broken { .. }), "{length}: {served:?}");
+        let mut client = Client::tcp();
+        client.send(1, &Request::read_holding_registers(0, 1).unwrap(), &mut [0; MAX_ADU]).unwrap();
+        assert!(matches!(client.receive(&frame), Received::Broken { .. }), "{length}");
+    }
+}

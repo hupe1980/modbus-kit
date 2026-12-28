@@ -14,9 +14,15 @@ fuzz_target!(|data: &[u8]| {
         Request::write_single_register(1, 2),
         Request::write_multiple_coils(0, &[true; 9]).unwrap(),
         Request::custom(0x41, &[1]).unwrap(),
+        Request::custom(0x08, &[0, 0, 1, 2]).unwrap(),
+        Request::custom(0x18, &[4, 0xDE]).unwrap(),
     ];
     let request = requests[usize::from(pick) % requests.len()];
-    let mut client = Client::rtu();
+    let mut client = match pick >> 6 {
+        0 | 1 => Client::rtu(),
+        2 => Client::rtu().with_local_echo(),
+        _ => Client::rtu_over_tcp(),
+    };
     client.send(1, &request, &mut [0; MAX_ADU]).unwrap();
     let mut rest = bytes;
     loop {

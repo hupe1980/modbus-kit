@@ -1,8 +1,8 @@
 # modbus-kit
 
-**Modbus TCP, RTU (RS-485) and RTU over TCP for Rust, client and server: a sans-I/O,
-`no_std`, allocation-free core with no dependencies, and a blocking client and server that
-take five lines.**
+**Modbus TCP (plain or TLS), RTU (RS-485) and RTU over TCP for Rust, client and server: a
+sans-I/O, `no_std`, allocation-free core with no dependencies, and blocking clients and
+servers on top.**
 
 [![CI](https://github.com/hupe1980/modbus-kit/actions/workflows/ci.yml/badge.svg)](https://github.com/hupe1980/modbus-kit/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](#license)
@@ -11,8 +11,8 @@ take five lines.**
 **[Documentation](https://hupe1980.github.io/modbus-kit/) · [API reference](https://docs.rs/modbus-kit)**
 
 > 🚧 **Experimental.** Checked byte for byte against every example of the Modbus
-> specification, against tokio-modbus, rmodbus and modbus-core as peers, and against
-> Wireshark's dissector. The API may still change before 1.0.
+> specification, against [eight other implementations](https://hupe1980.github.io/modbus-kit/docs/interop/)
+> as client and as server, and against Wireshark's dissector. The API may still change before 1.0.
 
 ```rust,no_run
 use modbus_kit::TcpClient;
@@ -28,8 +28,7 @@ Modbus? [Modbus in ten minutes](https://hupe1980.github.io/modbus-kit/docs/basic
 tables, units, frames and exceptions; [Troubleshooting](https://hupe1980.github.io/modbus-kit/docs/troubleshooting/)
 goes from symptom to fix.
 
-Every limit of the specification is checked before anything is sent: 126 registers is an
-error that says so, not a frame a device answers with an exception you have to look up.
+Every limit of the specification is checked before anything is sent:
 
 ```rust
 use modbus_kit::Request;
@@ -45,9 +44,9 @@ assert_eq!(err.to_string(), "read holding registers (0x03): count 126 exceeds th
 | **Framings** | Modbus TCP (MBAP), RTU on a serial line, RTU over TCP (serial gateways) |
 | **Functions** | 01–06, 15, 16, 22 (mask write), 23 (read/write), 43/14 (device identification); any other code raw |
 | **Client** (sans-I/O) | strict matching: on TCP the transaction id *and* the unit must match; a late reply after a timeout is reported as stale, never taken for the next answer |
-| **RTU** (RS-485) | frames found by content (function, byte count, CRC), not by timing a PC cannot see; noise, a leading `0x00` and contradicting headers skipped; broadcast writes await nothing; t3.5 and turnaround kept |
-| **Server** (sans-I/O) | a `Handler` trait with defaults, a ready-made `Memory` store; checks in the specification's order (01 → 03 → 02) before your code runs; silent on broadcast, other units and bad CRC |
-| **Blocking I/O** (`std`, no dependency) | `TcpClient` with reconnect, over a socket or your TLS stream (Modbus/TCP Security); `RtuClient` over any `Read + Write` port; `.unit(n)`, `.broadcast()`, `with_trace`; timeouts that say what was discarded; `TcpServer` for simulators |
+| **RTU** (RS-485) | frames found by content (function, byte count, CRC), not by timing; noise, a leading `0x00` and contradicting headers skipped; broadcast writes await nothing; t3.5 and turnaround kept |
+| **Server** (sans-I/O) | a `Handler` trait with defaults, a ready-made `Memory` store; checks in the specification's order (01 → 03 → 02) before your code runs; `authorize` decides per request; silent on broadcast, other units and bad CRC |
+| **Blocking I/O** (`std`, no dependency) | `TcpClient` that reconnects before a request, never repeats one, over a socket or your TLS stream (Modbus/TCP Security); `RtuClient` over any `Read + Write` port; `.unit(n)`, `.broadcast()`, `with_trace`; timeouts that say what was discarded; `TcpServer` and `RtuServer` for devices and simulators, stoppable |
 | **Values** | `WordOrder` (ABCD, CDAB, BADC, DCBA) for 32/64-bit integers and floats, text from registers with control characters escaped |
 | **Firmware** | the core builds for Cortex-M and RISC-V without allocator (embassy or bare metal); its release build has no panic path, checked in CI |
 
@@ -64,6 +63,9 @@ bus.broadcast().write_single_coil(0, true)?; // every device, no reply
 # Ok::<(), modbus_kit::Error>(())
 ```
 
+For an adapter that may be unplugged, `RtuClient::open_with(open, baud)` opens the port again;
+for one that hears its own transmission, add `.with_local_echo()`.
+
 A serial gateway in transparent mode: `RtuClient::over_tcp("192.168.1.20:4001")?`. To
 build a Modbus TCP to RTU gateway yourself, see `examples/gateway.rs`.
 
@@ -78,6 +80,8 @@ device.lock().unwrap().holding_registers_mut()[0] = 230; // change values while 
 TcpServer::bind("127.0.0.1:5020")?.serve(&device)?;
 # Ok::<(), std::io::Error>(())
 ```
+
+On a serial port: `RtuServer::new(port, 9600, Server::rtu(17)?).serve(&device)?`.
 
 Write your own device by implementing `Handler` (only the tables it has), or drive the
 sans-I/O `Server` yourself, e.g. on a microcontroller:
@@ -133,13 +137,14 @@ if let Received::Reply { reply, .. } = client.receive(&reply) {
 ## Security
 
 **Modbus has no authentication and no encryption.** Anyone who can reach a device's port
-can read and write everything it exposes, and a CRC only detects line noise: it does not
-say who sent a frame. Keep Modbus on a segmented network or behind a VPN; a server built
-with this crate answers every client that reaches it. For Modbus/TCP Security (mutual
+can read and write everything it exposes. Keep Modbus on a segmented network or behind a
+VPN. For Modbus/TCP Security (mutual
 TLS, port 802), `TcpClient::connect_with` and `TcpServer::serve_with` carry the rustls or
-native-tls stream you build. What the crate does guarantee:
-malformed, truncated and hostile bytes are errors, never panics (fuzzed); a late or
-foreign reply is never taken for the answer; device text is escaped before display. See
+native-tls stream you build, and the server asks your rule (by certificate role, unit,
+function) before each request.
+
+What the crate guarantees: hostile bytes are errors, never panics (fuzzed); a late or
+foreign TCP reply is never taken for the answer; device text is escaped before display. See
 [SECURITY.md](https://github.com/hupe1980/modbus-kit/blob/main/SECURITY.md) and [THREAT_MODEL.md](https://github.com/hupe1980/modbus-kit/blob/main/THREAT_MODEL.md).
 
 ## Try it

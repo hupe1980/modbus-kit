@@ -33,7 +33,7 @@ pub use unit::UnitId;
 pub use words::WordOrder;
 
 #[cfg(feature = "std")]
-pub use blocking::{Error, RtuClient, TcpClient, TcpServer};
+pub use blocking::{Error, RtuClient, RtuServer, TcpClient, TcpServer};
 
 /// The largest frame of any framing (Modbus TCP: 7-byte header and a 253-byte PDU). A
 /// buffer this long always holds one frame.
@@ -50,6 +50,8 @@ mod site {
     struct Comparison;
     #[doc = include_str!("../site/content/docs/getting-started.md")]
     struct GettingStarted;
+    #[doc = include_str!("../site/content/docs/interop.md")]
+    struct Interop;
     #[doc = include_str!("../site/content/docs/rtu.md")]
     struct Rtu;
     #[doc = include_str!("../site/content/docs/security.md")]

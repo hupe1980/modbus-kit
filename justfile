@@ -67,6 +67,10 @@ deny:
 oracles:
     cargo test --locked --release -p modbus-kit-oracles
 
+# Independent peers in containers, both directions, and evcc over TLS (needs Docker).
+interop:
+    cargo test --locked --release -p modbus-kit-oracles --test interop -- --ignored --nocapture
+
 # Fuzz each target (nightly + cargo-fuzz).
 fuzz seconds="60":
     cd fuzz && for t in request response tcp_client rtu_client server_tcp server_rtu words; do cargo +nightly fuzz run "$t" -- -max_total_time={{seconds}} -timeout=20 || exit 1; done

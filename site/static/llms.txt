@@ -1,8 +1,8 @@
 # modbus-kit
 
 > Modbus TCP, RTU (RS-485) and RTU over TCP for Rust, client and server. A sans-I/O,
-> no_std, allocation-free core with no dependencies, plus blocking TcpClient, RtuClient and
-> TcpServer behind the default `std` feature. MIT OR Apache-2.0.
+> no_std, allocation-free core with no dependencies, plus blocking TcpClient, RtuClient,
+> TcpServer and RtuServer behind the default `std` feature. MIT OR Apache-2.0.
 
 - Crate: https://crates.io/crates/modbus-kit (`cargo add modbus-kit`)
 - API reference: https://docs.rs/modbus-kit
@@ -15,7 +15,9 @@ must match the transaction id and the unit; a late reply is discarded as stale. 
 are found by content and CRC; noise is skipped. A timeout reports why received bytes were
 discarded; `with_trace` shows every byte. Modbus/TCP Security (TLS, port 802): bring a
 rustls or native-tls stream through `TcpClient::connect_with` / `TcpServer::serve_with`;
-no dependency is added. `blocking::Link` names every client in a bound
+no dependency is added; `serve_with` takes a rule that admits or refuses (01) each request,
+`Handler::authorize` one that does not depend on the peer. Clients reconnect before the next
+request and never send one twice. `blocking::Link` names every client in a bound
 (`impl<L: Link> T for UnitScope<'_, L>`).
 
 ## Docs
@@ -23,9 +25,11 @@ no dependency is added. `blocking::Link` names every client in a bound
 - [Getting started](https://hupe1980.github.io/modbus-kit/docs/getting-started/): read and write over TCP, errors, sharing a client
 - [Modbus in ten minutes](https://hupe1980.github.io/modbus-kit/docs/basics/): tables, units, frames, exceptions
 - [Serial lines (RTU)](https://hupe1980.github.io/modbus-kit/docs/rtu/): ports, timing, broadcast, gateways, RS-485 direction, tracing
-- [Devices and simulators](https://hupe1980.github.io/modbus-kit/docs/server/): Handler, Memory, TcpServer
+- [Devices and simulators](https://hupe1980.github.io/modbus-kit/docs/server/): Handler, Memory, TcpServer, RtuServer, authorization
 - [Register values](https://hupe1980.github.io/modbus-kit/docs/values/): word order, floats, text
 - [Async and firmware](https://hupe1980.github.io/modbus-kit/docs/async-and-embedded/): tokio, embassy, no_std
 - [Troubleshooting](https://hupe1980.github.io/modbus-kit/docs/troubleshooting/): from symptom to fix
 - [Security](https://hupe1980.github.io/modbus-kit/docs/security/): Modbus has no authentication; Modbus/TCP Security (TLS) with your stream
-- [Compared](https://hupe1980.github.io/modbus-kit/docs/comparison/): tokio-modbus, rmodbus, modbus-core
+- [Comparison](https://hupe1980.github.io/modbus-kit/docs/comparison/): tokio-modbus, rmodbus, modbus-core
+- [Interoperability](https://hupe1980.github.io/modbus-kit/docs/interop/): results with eight implementations and evcc
+- [Supported features](https://hupe1980.github.io/modbus-kit/docs/status/): framings, function codes, scope

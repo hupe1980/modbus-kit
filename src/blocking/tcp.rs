@@ -2,19 +2,17 @@ use core::any::Any;
 use core::fmt;
 use std::boxed::Box;
 use std::io::{self, Read, Write};
-use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::net::{TcpStream, ToSocketAddrs};
+use std::string::ToString;
 use std::time::Duration;
 use std::vec::Vec;
 
 use super::sealed::Exchange;
-use super::{DeviceInfo, Engine, Error, Link, Mbap, UnitScope, as_tcp, mismatch, tcp_open as open};
+use super::{DeviceInfo, Engine, Error, Link, Mbap, Session, UnitScope, as_tcp, mismatch, tcp_open};
 use crate::pdu::{Coils, ReadDeviceIdCode, Registers};
 use crate::{Request, Response, UnitId};
 
 const TIMEOUT: Duration = Duration::from_secs(1);
-
-/// Opens the stream again after the connection was lost.
-type Opener<S> = Box<dyn FnMut() -> io::Result<S> + Send>;
 
 /// A blocking Modbus TCP client, over a plain socket or any stream you build (TLS).
 ///
@@ -27,10 +25,21 @@ type Opener<S> = Box<dyn FnMut() -> io::Result<S> + Send>;
 /// # Ok::<(), modbus_kit::Error>(())
 /// ```
 ///
-/// Timeouts: 3 s to connect and 1 s per request by default. After an I/O error or a
-/// broken stream the client reconnects before its next request when it can open the
-/// connection itself ([`Self::connect`], [`Self::connect_with`]); a request is never
-/// sent twice.
+/// Timeouts: 3 s to connect and 1 s per request by default.
+///
+/// # Reconnecting
+///
+/// A client that can open its connection itself ([`Self::connect`],
+/// [`Self::connect_with`]) does so before the next request when
+///
+/// - the last one ended in an I/O error or a broken stream,
+/// - the peer has closed the connection meanwhile, as servers do with idle ones (seen
+///   before sending on a plain `TcpStream`; over TLS the first request finds out and
+///   fails with [`Error::Io`]), or
+/// - three requests in a row timed out without a single byte coming back.
+///
+/// The old connection is closed first, for devices that accept only one, and a host name
+/// is resolved again. A request is never sent twice.
 ///
 /// # Modbus/TCP Security (TLS)
 ///
@@ -54,20 +63,17 @@ type Opener<S> = Box<dyn FnMut() -> io::Result<S> + Send>;
 /// # Ok::<(), modbus_kit::Error>(())
 /// ```
 pub struct TcpClient<S = TcpStream> {
-    stream: S,
-    open: Option<Opener<S>>,
+    session: Session<S>,
     unit: UnitId,
-    lost: bool,
     engine: Engine,
 }
 
 impl<S: fmt::Debug> fmt::Debug for TcpClient<S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TcpClient")
-            .field("stream", &self.stream)
+            .field("stream", &self.session.stream)
             .field("unit", &self.unit)
-            .field("reconnects", &self.open.is_some())
-            .field("lost", &self.lost)
+            .field("reconnects", &self.session.open.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -84,10 +90,12 @@ macro_rules! for_default_unit {
 }
 
 impl TcpClient {
-    /// Connect to `addr`; requests without [`Self::unit`] go to `unit`.
-    pub fn connect(addr: impl ToSocketAddrs, unit: impl Into<UnitId>) -> io::Result<Self> {
-        let addrs: Vec<SocketAddr> = addr.to_socket_addrs()?.collect();
-        Self::connect_with(move || open(&addrs), unit)
+    /// Connect to `addr` (`"192.168.1.50:502"`, `"meter.local:502"`, a `SocketAddr`);
+    /// requests without [`Self::unit`] go to `unit`.
+    #[allow(clippy::needless_pass_by_value)] // an address reads best by value
+    pub fn connect(addr: impl ToSocketAddrs + ToString, unit: impl Into<UnitId>) -> io::Result<Self> {
+        let addr = addr.to_string();
+        Self::connect_with(move || tcp_open(&addr), unit)
     }
 }
 
@@ -100,28 +108,26 @@ impl<S: Read + Write + Any> TcpClient<S> {
         unit: impl Into<UnitId>,
     ) -> io::Result<Self> {
         let stream = open()?;
-        let mut client = Self::build(stream, unit.into());
-        client.open = Some(Box::new(open));
-        client.prepare()?;
-        Ok(client)
+        Self::build(Session::new(stream, Some(Box::new(open)), true), unit.into())
     }
 
     /// Use a connection you opened, plain or TLS. Such a client cannot reconnect: after
     /// the connection is lost, requests fail with [`io::ErrorKind::NotConnected`].
     pub fn from_stream(stream: S, unit: impl Into<UnitId>) -> io::Result<Self> {
-        let mut client = Self::build(stream, unit.into());
-        client.prepare()?;
-        Ok(client)
+        Self::build(Session::new(stream, None, true), unit.into())
     }
 
-    const fn build(stream: S, unit: UnitId) -> Self {
-        Self { stream, open: None, unit, lost: false, engine: Engine::tcp(TIMEOUT) }
+    fn build(session: Session<S>, unit: UnitId) -> io::Result<Self> {
+        let mut client = Self { session, unit, engine: Engine::tcp(TIMEOUT) };
+        client.prepare()?;
+        Ok(client)
     }
 
     /// A plain socket gets the write timeout; other streams bring their own.
     fn prepare(&mut self) -> io::Result<()> {
         let timeout = Some(self.engine.timeout).filter(|t| !t.is_zero());
-        as_tcp(&mut self.stream).map_or(Ok(()), |tcp| tcp.set_write_timeout(timeout))
+        let tcp = self.session.stream.as_mut().and_then(as_tcp);
+        tcp.map_or(Ok(()), |tcp| tcp.set_write_timeout(timeout))
     }
 
     /// Wait at most `timeout` for each answer. A zero timeout refuses every request
@@ -145,16 +151,17 @@ impl<S: Read + Write + Any> TcpClient<S> {
     /// Close the connection and open it again. Fails with
     /// [`io::ErrorKind::NotConnected`] for a client made with [`Self::from_stream`].
     pub fn reconnect(&mut self) -> io::Result<()> {
-        let Some(open) = self.open.as_mut() else {
-            return Err(io::Error::new(
-                io::ErrorKind::NotConnected,
-                "connection lost; a client made from a stream cannot reopen it",
-            ));
-        };
-        self.stream = open()?;
-        self.engine.reset();
-        self.lost = false;
-        self.prepare()
+        self.session.close()?;
+        self.ensure_open()
+    }
+
+    fn ensure_open(&mut self) -> io::Result<()> {
+        let (_, fresh) = self.session.ready()?;
+        if fresh {
+            self.engine.reset();
+            self.prepare()?;
+        }
+        Ok(())
     }
 
     /// The requests of another unit behind the same connection (a gateway).
@@ -168,14 +175,20 @@ impl<S: Read + Write + Any> TcpClient<S> {
         self.exchange(unit, request)?.ok_or_else(|| mismatch(request))
     }
 
-    /// The connection: e.g. the TLS session, to read the peer's certificate.
-    pub const fn get_ref(&self) -> &S {
-        &self.stream
+    /// The connection, e.g. the TLS session, to read the peer's certificate; `None` after
+    /// it was lost, until the next request.
+    pub const fn get_ref(&self) -> Option<&S> {
+        self.session.stream.as_ref()
     }
 
-    /// The connection, to reconfigure it.
-    pub const fn get_mut(&mut self) -> &mut S {
-        &mut self.stream
+    /// The connection, to reconfigure it; `None` after it was lost.
+    pub const fn get_mut(&mut self) -> Option<&mut S> {
+        self.session.stream.as_mut()
+    }
+
+    /// Give the connection back, if it is open.
+    pub fn into_inner(self) -> Option<S> {
+        self.session.stream
     }
 
     for_default_unit! {
@@ -214,13 +227,15 @@ impl<S: Read + Write + Any> Exchange for TcpClient<S> {
         unit: UnitId,
         request: &Request<'_>,
     ) -> Result<Option<Response<'b>>, Error> {
-        if self.lost {
-            self.reconnect()?;
+        if let Some(tcp) = self.session.stream.as_mut().and_then(as_tcp) {
+            if self.engine.peer_closed(tcp) {
+                self.session.stream = None;
+            }
         }
-        let result = self.engine.exchange(&mut Mbap(&mut self.stream), unit, request);
-        if result.as_ref().is_err_and(Error::loses_connection) {
-            self.lost = true;
-        }
+        self.ensure_open()?;
+        let (stream, _) = self.session.ready()?;
+        let result = self.engine.exchange(&mut Mbap(stream), unit, request);
+        self.session.observe(&result);
         result
     }
 }

@@ -1,7 +1,10 @@
 +++
 title = "Getting started"
-description = "Add modbus-kit, read and write a device over Modbus TCP, handle exceptions and timeouts."
+description = "Add modbus-kit to a Rust project, read and write registers over Modbus TCP, and handle exceptions, timeouts and late replies."
 weight = 10
+
+[extra]
+seo_title = "Read and write Modbus TCP registers in Rust"
 +++
 
 New to Modbus? [Modbus in ten minutes](@/docs/basics.md) covers the four tables, units
@@ -13,9 +16,9 @@ one off, that is why.
 
 ```toml
 [dependencies]
-modbus-kit = "0.3"
+modbus-kit = "0.4"
 # For a microcontroller (no std, no allocator):
-# modbus-kit = { version = "0.3", default-features = false }
+# modbus-kit = { version = "0.4", default-features = false }
 ```
 
 ## Read and write over TCP
@@ -43,9 +46,8 @@ Every call returns `Result<_, modbus_kit::Error>`:
 
 `error.is_retryable()` answers the last column; nothing is retried for you. Exceptions
 compare by their code, so `error.exception() == Some(Exception::IllegalDataAddress)`
-tells "no such register" (the end of a SunSpec model walk) from a failing device without
-a magic number. Messages name
-what happened in words, with the code in hex:
+tells "no such register" (the end of a SunSpec model walk) from a failing device. Messages
+say what happened in words, with the code in hex:
 
 ```text
 read holding registers (0x03): count 126 exceeds the maximum of 125

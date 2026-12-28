@@ -16,7 +16,7 @@ a = "Yes. The core never does I/O: the same Client and Server run under tokio, e
 
 [[extra.faq]]
 q = "How do I build a Modbus simulator or device?"
-a = "Fill a Memory store, or implement the Handler trait for only the tables your device has, and serve it with TcpServer::bind(address)?.serve(&device). The server checks every request in the specification's order before your code runs."
+a = "Fill a Memory store, or implement the Handler trait for only the tables your device has, and serve it with TcpServer::bind(address)?.serve(&device), or on a serial port with RtuServer. The server checks every request in the specification's order before your code runs."
 
 [[extra.faq]]
 q = "Why do I get strange float values?"
@@ -28,7 +28,7 @@ a = "Usually the unit, the serial settings or the gateway kind. modbus-kit's tim
 
 [[extra.faq]]
 q = "Is there a tokio-modbus alternative without tokio?"
-a = "modbus-kit has no dependencies and a sans-I/O core, so it runs under tokio, embassy, threads or bare metal, with blocking TcpClient, RtuClient and TcpServer included. It was tested against tokio-modbus as client and as server."
+a = "modbus-kit has no dependencies and a sans-I/O core, so it runs under tokio, embassy, threads or bare metal, with blocking clients and servers for TCP and serial lines included. It is tested against tokio-modbus, libmodbus, pymodbus and five more as client and as server."
 
 [[extra.faq]]
 q = "How do I bridge Modbus TCP to RTU?"
@@ -36,9 +36,13 @@ a = "examples/gateway.rs forwards Modbus TCP requests to an RS-485 line or a tra
 
 [[extra.faq]]
 q = "Does modbus-kit support Modbus TLS (Modbus/TCP Security, Secure SunSpec Modbus)?"
-a = "Yes, without a dependency: build the TLS stream with rustls or native-tls and pass an opener to TcpClient::connect_with; the client reconnects through it. TcpServer::serve_with serves over TLS. Mutual TLS with the role certificate (OID 1.3.6.1.4.1.50316.802.1) is tested end to end."
+a = "Yes, without a dependency: build the TLS stream with rustls or native-tls and pass an opener to TcpClient::connect_with; the client reconnects through it. TcpServer::serve_with serves over TLS and asks your rule before each request, so a role may read but not write. Mutual TLS with the role certificate (OID 1.3.6.1.4.1.50316.802.1) is tested end to end."
+
+[[extra.faq]]
+q = "What happens when the connection drops or the device closes it?"
+a = "TcpClient opens a new connection before the next request: after an error, when the device closed an idle connection, and after three timeouts without a byte. It closes the old connection first and never sends a request twice. RtuClient::open_with does the same for a serial port that failed."
 
 [[extra.faq]]
 q = "Is Modbus secure?"
-a = "No. Modbus has no authentication and no encryption; anyone who reaches a device can read and write it. Keep it on a segmented network or behind a VPN, or use Modbus/TCP Security where devices offer it. modbus-kit guarantees that hostile bytes never crash it and that a late or foreign reply is never taken for an answer."
+a = "No. Modbus has no authentication and no encryption; anyone who reaches a device can read and write it. Keep it on a segmented network or behind a VPN, or use Modbus/TCP Security where devices offer it. modbus-kit guarantees that hostile bytes never crash it and, on TCP, that a late or foreign reply is never taken for an answer."
 +++

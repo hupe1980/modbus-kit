@@ -1,10 +1,13 @@
+use core::fmt;
+use std::boxed::Box;
 use std::io::{self, Read, Write};
-use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::net::{TcpStream, ToSocketAddrs};
+use std::string::ToString;
 use std::time::Duration;
 
 use super::Link;
 use super::sealed::Exchange;
-use super::{Engine, Error, Port, UnitScope};
+use super::{Engine, Error, Port, Session, UnitScope};
 use crate::client::Client;
 use crate::pdu::{InvalidRequest, Problem};
 use crate::rtu::Timing;
@@ -30,33 +33,79 @@ const TIMEOUT: Duration = Duration::from_secs(1);
 /// let pump = bus.unit(2).read_coils(0, 4)?;
 /// # Ok::<(), modbus_kit::Error>(())
 /// ```
-#[derive(Debug)]
+///
+/// For a USB adapter that may be unplugged, use [`Self::open_with`].
 pub struct RtuClient<P> {
-    port: Port<P>,
+    session: Session<Port<P>>,
     engine: Engine,
-    /// RTU over TCP: how to open the connection again after it failed.
-    reopen: Option<Reopen<P>>,
+    /// RTU over TCP: whether the peer has closed the connection.
+    peer_closed: Option<fn(&mut Engine, &mut P) -> bool>,
 }
 
-#[derive(Debug)]
-struct Reopen<P> {
-    addrs: std::vec::Vec<SocketAddr>,
-    open: fn(&[SocketAddr]) -> io::Result<P>,
-    lost: bool,
+impl<P: fmt::Debug> fmt::Debug for RtuClient<P> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RtuClient")
+            .field("port", &self.session.stream.as_ref().map(|p| &p.inner))
+            .field("reopens", &self.session.open.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 impl<P: Read + Write> RtuClient<P> {
     /// A client on `port`, which runs at `baud` (for the line timing).
     pub fn new(port: P, baud: u32) -> Self {
-        Self::build(port, false, Client::rtu(), Timing::for_baud(baud))
+        let port = Port { inner: port, eof_is_closed: false };
+        let engine = Engine::rtu(Client::rtu(), Timing::for_baud(baud), TIMEOUT);
+        Self { session: Session::new(port, None, false), engine, peer_closed: None }
     }
 
-    fn build(port: P, eof_is_closed: bool, client: Client, timing: Timing) -> Self {
-        Self {
-            port: Port { inner: port, eof_is_closed },
-            engine: Engine::rtu(client, timing, TIMEOUT),
-            reopen: None,
+    /// Open the port with `open`, and again before the next request after it failed: a USB
+    /// adapter that was unplugged, a pseudo-terminal that went away. The failed port is
+    /// closed first; a request is never sent twice.
+    ///
+    /// ```no_run
+    /// # fn open(path: &str, baud: u32) -> std::io::Result<std::fs::File> { unimplemented!() }
+    /// use modbus_kit::RtuClient;
+    ///
+    /// let mut bus = RtuClient::open_with(|| open("/dev/ttyUSB0", 9600), 9600)?;
+    /// # Ok::<(), modbus_kit::Error>(())
+    /// ```
+    pub fn open_with(
+        mut open: impl FnMut() -> io::Result<P> + Send + 'static,
+        baud: u32,
+    ) -> io::Result<Self> {
+        let mut open = move || Ok(Port { inner: open()?, eof_is_closed: false });
+        let port = open()?;
+        let engine = Engine::rtu(Client::rtu(), Timing::for_baud(baud), TIMEOUT);
+        Ok(Self { session: Session::new(port, Some(Box::new(open)), false), engine, peer_closed: None })
+    }
+
+    /// Close the port or connection and open it again. Fails with
+    /// [`io::ErrorKind::NotConnected`] for a client made with [`Self::new`].
+    pub fn reconnect(&mut self) -> io::Result<()> {
+        self.session.close()?;
+        self.ensure_open()
+    }
+
+    fn ensure_open(&mut self) -> io::Result<()> {
+        let (_, fresh) = self.session.ready()?;
+        if fresh {
+            self.engine.reset();
         }
+        Ok(())
+    }
+
+    /// The RS-485 adapter hears its own transmission: take the echo of each request off
+    /// the line, and only what follows as the answer.
+    ///
+    /// Without this, a single write (05, 06) or mask write (22) to an absent device looks
+    /// successful on such an adapter, because the reply repeats the request. A read shows
+    /// it: it times out with [`Discard::Echo`](crate::client::Discard::Echo). Set on an
+    /// adapter that does not echo, every request times out.
+    #[must_use]
+    pub fn with_local_echo(mut self) -> Self {
+        self.engine.set_local_echo();
+        self
     }
 
     /// Wait at most `timeout` for each answer. A zero timeout refuses every request
@@ -93,52 +142,45 @@ impl<P: Read + Write> RtuClient<P> {
         Broadcast { client: self }
     }
 
-    /// The port.
-    pub const fn get_ref(&self) -> &P {
-        &self.port.inner
+    /// The port; `None` after it was lost, until the next request opens it again.
+    pub fn get_ref(&self) -> Option<&P> {
+        self.session.stream.as_ref().map(|p| &p.inner)
     }
 
-    /// The port, to reconfigure it.
-    pub const fn get_mut(&mut self) -> &mut P {
-        &mut self.port.inner
+    /// The port, to reconfigure it; `None` after it was lost.
+    pub fn get_mut(&mut self) -> Option<&mut P> {
+        self.session.stream.as_mut().map(|p| &mut p.inner)
     }
 
-    /// Give the port back.
-    pub fn into_inner(self) -> P {
-        self.port.inner
+    /// Give the port back, if it is open.
+    pub fn into_inner(self) -> Option<P> {
+        self.session.stream.map(|p| p.inner)
     }
 }
 
 impl RtuClient<TcpStream> {
-    /// RTU frames over a TCP connection: a serial gateway in transparent mode. After an
-    /// I/O error the client reconnects before its next request; a request is never sent
-    /// twice.
-    pub fn over_tcp(addr: impl ToSocketAddrs) -> io::Result<Self> {
-        let addrs: std::vec::Vec<_> = addr.to_socket_addrs()?.collect();
-        let stream = open_over_tcp(&addrs)?;
+    /// RTU frames over a TCP connection: a serial gateway in transparent mode. It
+    /// reconnects like a [`TcpClient`](super::TcpClient#reconnecting): after an error,
+    /// after the gateway closed the connection, and after three timeouts in a row without
+    /// a byte. A request is never sent twice.
+    #[allow(clippy::needless_pass_by_value)] // an address reads best by value
+    pub fn over_tcp(addr: impl ToSocketAddrs + ToString) -> io::Result<Self> {
+        let addr = addr.to_string();
+        let open = move || {
+            let stream = super::tcp_open(&addr)?;
+            stream.set_read_timeout(Some(Duration::from_millis(10)))?;
+            stream.set_write_timeout(Some(TIMEOUT))?;
+            Ok(Port { inner: stream, eof_is_closed: true })
+        };
+        let port = open()?;
         let mut timing = Timing::for_baud(u32::MAX);
         timing.t3_5 = Duration::ZERO;
-        let mut client = Self::build(stream, true, Client::rtu_over_tcp(), timing);
-        client.reopen = Some(Reopen { addrs, open: open_over_tcp, lost: false });
-        Ok(client)
+        Ok(Self {
+            session: Session::new(port, Some(Box::new(open)), true),
+            engine: Engine::rtu(Client::rtu_over_tcp(), timing, TIMEOUT),
+            peer_closed: Some(Engine::peer_closed),
+        })
     }
-
-    /// Close the connection and open it again.
-    pub fn reconnect(&mut self) -> io::Result<()> {
-        if let Some(reopen) = &mut self.reopen {
-            self.port.inner = (reopen.open)(&reopen.addrs)?;
-            reopen.lost = false;
-            self.engine.reset();
-        }
-        Ok(())
-    }
-}
-
-fn open_over_tcp(addrs: &[SocketAddr]) -> io::Result<TcpStream> {
-    let stream = super::tcp_open(addrs)?;
-    stream.set_read_timeout(Some(Duration::from_millis(10)))?;
-    stream.set_write_timeout(Some(TIMEOUT))?;
-    Ok(stream)
 }
 
 impl<P: Read + Write> Link for RtuClient<P> {}
@@ -157,17 +199,17 @@ impl<P: Read + Write> Exchange for RtuClient<P> {
 }
 
 impl<P: Read + Write> RtuClient<P> {
-    /// One exchange; over TCP, reopen a lost connection first.
+    /// One exchange, on a port that is open.
     fn send<'b>(&'b mut self, unit: UnitId, request: &Request<'_>) -> Result<Option<Response<'b>>, Error> {
-        if let Some(reopen) = self.reopen.as_mut().filter(|r| r.lost) {
-            self.port.inner = (reopen.open)(&reopen.addrs).map_err(Error::Io)?;
-            reopen.lost = false;
-            self.engine.reset();
+        if let (Some(peer_closed), Some(port)) = (self.peer_closed, &mut self.session.stream) {
+            if peer_closed(&mut self.engine, &mut port.inner) {
+                self.session.stream = None;
+            }
         }
-        let result = self.engine.exchange(&mut self.port, unit, request);
-        if let Some(reopen) = &mut self.reopen {
-            reopen.lost |= result.as_ref().is_err_and(Error::loses_connection);
-        }
+        self.ensure_open()?;
+        let (port, _) = self.session.ready()?;
+        let result = self.engine.exchange(port, unit, request);
+        self.session.observe(&result);
         result
     }
 }

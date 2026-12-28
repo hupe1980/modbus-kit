@@ -1,5 +1,48 @@
 # Changelog
 
+## 0.4.0 (2026-12-28)
+
+Sessions that survive the field, authorization per request, and devices on a serial line.
+
+Breaking changes:
+
+- `TcpServer::serve_with` takes a third argument, the rule that admits each request:
+  `|stream, unit, request| -> bool`. A refusal answers exception 01 and nothing runs. Pass
+  `|_, _, _| true` for the former behaviour.
+- `get_ref`, `get_mut` and `into_inner` of both clients return an `Option`: `None` while
+  the connection is closed. The old connection is now closed before a new one is opened,
+  for devices that accept only one.
+- `TcpClient::connect` and `RtuClient::over_tcp` take an address that is also `ToString`
+  (`"host:502"`, a `SocketAddr`; a `(host, port)` pair no longer) and resolve it again at
+  every connect.
+- `RtuClient::reconnect` fails with `NotConnected` for a client made with `new`, which it
+  cannot reopen; it returned `Ok` without doing anything.
+- `Discard` has two more reasons: `Echo` and `Incomplete`.
+- `RtuClient` is `Send` but no longer `Sync`.
+
+Added:
+
+- `Handler::authorize(unit, request)`: decide before anything is executed.
+- `RtuServer`: a device or simulator on a serial port.
+- `TcpServer::stop_handle` and `RtuServer::stop_handle`; `with_max_connections`.
+- `RtuClient::open_with(open, baud)`: opens the port again after it failed.
+- `with_local_echo` on `RtuClient` and `Client`, for RS-485 adapters whose echo of a write
+  passed for the device's reply.
+- `TcpClient::into_inner`.
+- Interoperability tests with eight other implementations, both directions, and evcc over
+  TLS (`just interop`).
+
+Fixes:
+
+- A connection the server closed while idle (many do after 30–60 s) cost the next request
+  an I/O error; the client now notices before it sends.
+- A path that died without a word made every request time out for as long as the operating
+  system kept the connection; three timeouts without a byte now open a new one.
+- A handler that panicked kept its connection's slot: 32 panics ended service for good. A
+  system that could not start a thread ended the server.
+- RTU over TCP: the reply to a custom function, split by a network pause, was dropped.
+- RTU: replies to 07, 08, 11, 12, 17, 20, 21 and 24 end by their content, not by silence.
+
 ## 0.3.1 (2026-12-09)
 
 Docs, with tests for what they claim:

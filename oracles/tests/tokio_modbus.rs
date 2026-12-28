@@ -1,5 +1,6 @@
 //! Interoperability with tokio-modbus (slowtec, MIT/Apache-2.0): its client against our
 //! server, byte for byte; our blocking clients against its servers.
+#![forbid(unsafe_code)]
 
 #[path = "../../tests/support/mod.rs"]
 mod support;

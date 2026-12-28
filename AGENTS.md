@@ -40,6 +40,7 @@ facts and traps an agent needs before touching code.
 just ci          # test, lint, no-std, panic-free, deny, oracles: the gate
 just test        # tests and README doctests, no_std lib tests, MSRV 1.85, examples
 just oracles     # tokio-modbus, rmodbus, modbus-core as peers; tshark if installed
+just interop     # eight peers in containers and evcc over TLS (Docker); not in `just ci`
 just fuzz 60     # every fuzz target for 60 s (nightly, cargo-fuzz)
 just site        # serve site/ with zola
 just doctor      # which of the tools above are missing
@@ -56,10 +57,11 @@ Run `cargo fmt` after any scripted edit. Read a verdict from a log, not a pipe:
 | `src/tcp.rs`, `src/rtu.rs` | framing: MBAP; address + PDU + CRC, `Timing` |
 | `src/client.rs` | sans-I/O client: send, receive, idle, matching |
 | `src/server.rs` | sans-I/O server, `Handler`, `Memory` |
-| `src/blocking/` | `TcpClient`, `RtuClient`, the shared `Engine`, `TcpServer` |
+| `src/blocking/` | `TcpClient`, `RtuClient` over the shared `Session` (open, closed, reopen) and `Engine` (one exchange); `TcpServer`, `RtuServer` over one serving loop |
 | `src/words.rs` | `WordOrder`, text from registers |
 | `tests/regressions.rs` | failures reported against other crates, named after the public issue |
-| `oracles/` | interoperability tests against other implementations |
+| `tests/sessions.rs` | what happens between requests: idle close, dead paths, slots, stopping |
+| `oracles/` | tests against other implementations; `tests/interop.rs` lists every peer's known differences, which the interop page repeats |
 
 ## Traps
 
@@ -75,7 +77,11 @@ Run `cargo fmt` after any scripted edit. Read a verdict from a log, not a pipe:
   completes only on `idle()` (a silence of t3.5). Keep both paths when changing RTU.
 - **TCP matching is strict:** transaction id *and* unit. Do not relax it for a device
   that echoes a different unit; that is how a late reply becomes the next answer.
+- **A client closes the old stream before it opens the next** (single-connection devices,
+  exclusive serial ports) and never resends a request. Silence reopens TCP only, never a
+  serial port.
 - **`UnitScope::call` consumes the scope** so its `Response` can borrow the client's
   buffer; internal callers use the private `reply`.
 - **The server validates in the specification's order** (01, then 03, then 02) before the
-  handler. Tests pin the order; a handler never sees an invalid request.
+  handler, `authorize` between validation and execution. Tests pin the order; a handler
+  never sees an invalid request.

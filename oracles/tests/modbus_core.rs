@@ -1,5 +1,6 @@
 //! Byte-for-byte codec comparison with modbus-core (slowtec, MIT/Apache-2.0): every request
 //! and response both crates type must decode in both and re-encode to the same bytes.
+#![forbid(unsafe_code)]
 
 #[path = "../../tests/support/mod.rs"]
 mod support;

@@ -189,12 +189,33 @@ impl Response<'_> {
 /// itself borrows the caller's data and cannot be kept).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Expect {
-    Bits { function: u8, count: u16 },
-    Registers { function: u8, count: u16 },
-    Echo { function: u8, first: u16, second: u16 },
-    Mask { address: u16, and_mask: u16, or_mask: u16 },
-    DeviceId { code: ReadDeviceIdCode, object: u8 },
-    Custom { function: u8 },
+    Bits {
+        function: u8,
+        count: u16,
+    },
+    Registers {
+        function: u8,
+        count: u16,
+    },
+    Echo {
+        function: u8,
+        first: u16,
+        second: u16,
+    },
+    Mask {
+        address: u16,
+        and_mask: u16,
+        or_mask: u16,
+    },
+    DeviceId {
+        code: ReadDeviceIdCode,
+        object: u8,
+    },
+    /// `len`: the request PDU's length, which a diagnostics (08) reply repeats.
+    Custom {
+        function: u8,
+        len: u8,
+    },
 }
 
 impl Expect {
@@ -226,7 +247,7 @@ impl Expect {
                 Self::Mask { address, and_mask, or_mask }
             }
             Request::ReadDeviceIdentification { code, object } => Self::DeviceId { code, object },
-            Request::Custom { function, .. } => Self::Custom { function },
+            Request::Custom { function, data } => Self::Custom { function, len: (1 + data.len()) as u8 },
         }
     }
 
@@ -235,7 +256,7 @@ impl Expect {
             Self::Bits { function, .. }
             | Self::Registers { function, .. }
             | Self::Echo { function, .. }
-            | Self::Custom { function } => function,
+            | Self::Custom { function, .. } => function,
             Self::Mask { .. } => FunctionCode::MASK_WRITE_REGISTER.0,
             Self::DeviceId { .. } => FunctionCode::ENCAPSULATED_INTERFACE.0,
         }
@@ -275,7 +296,7 @@ impl Expect {
             Self::DeviceId { .. } => {
                 super::device_id::data_len(pdu.get(1..).unwrap_or_default()).map(|n| n.map(|n| n + 1))
             }
-            Self::Custom { .. } => Ok(None),
+            Self::Custom { len, .. } => Ok(custom_len(function, len, pdu)),
         }
     }
 
@@ -370,9 +391,23 @@ impl Expect {
             Self::DeviceId { code, object } => {
                 Response::ReadDeviceIdentification(device_id(data, code, object)?)
             }
-            Self::Custom { function } => Response::Custom { function, data },
+            Self::Custom { function, .. } => Response::Custom { function, data },
         };
         Ok(Ok(response))
+    }
+}
+
+/// The PDU length of a reply to a function this crate does not type, where the
+/// specification fixes or announces it. `None`: more bytes are needed, or only silence
+/// ends the reply (user-defined functions, other MEI types).
+fn custom_len(function: u8, request_len: u8, pdu: &[u8]) -> Option<usize> {
+    match function {
+        0x07 => Some(2),
+        0x08 => Some(request_len.into()),
+        0x0B => Some(5),
+        0x0C | 0x11 | 0x14 | 0x15 => pdu.get(1).map(|&n| 2 + usize::from(n)),
+        0x18 => be16(pdu, 1).map(|n| 3 + usize::from(n)),
+        _ => None,
     }
 }
 

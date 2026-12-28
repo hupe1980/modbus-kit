@@ -1,7 +1,10 @@
 +++
 title = "Devices and simulators"
-description = "Serve Modbus from your own code: the Handler trait, the ready-made Memory store, validation in the specification's order, RTU and TCP."
+description = "Write a Modbus server or simulator in Rust, on TCP or a serial port: the Memory store, the Handler trait, validation and authorization per request."
 weight = 30
+
+[extra]
+seo_title = "Write a Modbus server or simulator in Rust"
 +++
 
 ## A simulator in minutes
@@ -29,9 +32,11 @@ std::thread::spawn(move || server.serve(&device));
 `TcpServer::bind("127.0.0.1:0")` picks a free port (`local_addr()` tells which): the
 pattern for tests. `with_server(Server::tcp().units([1]))` restricts units, and
 `with_server(Server::rtu_over_tcp(17)?)` simulates a serial device behind a transparent
-gateway. At most 32 connections are served at once; one that sends nothing for 60 s
+gateway. At most 32 connections are served at once (`with_max_connections`; 1 behaves
+like the many devices that accept a single client); one that sends nothing for 60 s
 (`with_idle_timeout` to change) or does not read its replies is closed, so idle peers
-cannot hold every slot. `cargo run --example server` runs a
+cannot hold every slot. `serve` runs until the listener fails or another thread calls
+`stop()` on the server's `stop_handle()`. `cargo run --example server` runs a
 simulator whose input register 0 counts seconds.
 
 ## The server loop
@@ -50,6 +55,26 @@ The server never does I/O. Give it the bytes you have, it says what to do:
 One `Server` per connection (TCP) or per line (RTU). On a serial line, also call
 `server.idle(...)` when the line has been silent for t3.5: it completes requests for
 user-defined function codes, whose length nothing in the frame announces.
+
+## A device on a serial line
+
+`RtuServer` is the other end of `RtuClient`: it serves one port on the calling thread,
+keeps 3.5 characters of silence before each reply, executes broadcasts without answering,
+and stays quiet for other addresses.
+
+{% <rust> %}
+```rust,no_run
+# fn open_port() -> std::fs::File { unimplemented!() }
+use std::sync::{Arc, Mutex};
+use modbus_kit::{RtuServer, server::{Memory, Server}};
+
+let device = Arc::new(Mutex::new(Memory::<0, 0, 100, 0>::new()));
+RtuServer::new(open_port(), 9600, Server::rtu(17)?).serve(&device)?;
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+{% </rust> %}
+
+Open the port with a read timeout of 10–20 ms.
 
 ## Your own device: `Handler`
 
@@ -105,14 +130,43 @@ What the server does before your code runs:
 - **Single and multiple writes share one method.** Function 06 calls `write_registers`
   with one value, 05 calls `write_coils` with one bit.
 - **Mask write (22) and read/write (23)** are composed from your read and write methods:
-  a mask write reads the register, applies the masks and writes it; a read/write writes
-  first, then reads, as the specification requires.
+  a mask write reads the register, applies the masks and writes it. A read/write first
+  reads the range asked for, to refuse an impossible one before anything is written, then
+  writes, then reads again for the answer, which shows the new values as the
+  specification requires. A read with a side effect (clear on read) therefore runs twice.
 - **Device identification (43/14)** comes from `device_object(unit, id)`: return the
   value of an object or `None`. Streaming, "more follows", conformity level and the
   exceptions are handled for you.
 - **Anything else** goes to `custom(unit, function, data, out)`.
 
 Every method gets the unit, so one handler can be a gateway or several devices.
+
+## Who may do what: `authorize`
+
+`Handler::authorize(unit, request)` sees every valid request before anything runs. `Err`
+is the exception to answer, and nothing is executed: a device whose configuration can be
+locked, or one that never lets coils be switched remotely.
+
+{% <rust> %}
+```rust
+use modbus_kit::server::Handler;
+use modbus_kit::{Exception, Request, UnitId};
+
+struct Meter { locked: bool }
+
+impl Handler for Meter {
+    fn authorize(&mut self, _: UnitId, request: &Request<'_>) -> Result<(), Exception> {
+        if self.locked && !request.is_read_only() {
+            return Err(Exception::IllegalFunction);
+        }
+        Ok(())
+    }
+}
+```
+{% </rust> %}
+
+A rule that depends on *who* asks belongs to the connection: see
+[Security](@/docs/security.md#who-may-do-what).
 
 ## RTU and unit filters
 

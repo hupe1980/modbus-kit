@@ -1,5 +1,6 @@
 //! Comparison with rmodbus (MIT/Apache-2.0): its client's requests against ours, byte for
 //! byte, and its server's replies against our server's for the same store.
+#![forbid(unsafe_code)]
 
 #[path = "../../tests/support/mod.rs"]
 mod support;

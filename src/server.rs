@@ -17,13 +17,14 @@
 //! ```
 //!
 //! The order of checks ([AP §6], state diagrams): an unknown function answers 01; a wrong
-//! quantity or structure 03; a range past `0xFFFF` 02; then the handler decides, and
-//! answers 02 for an address it does not have.
+//! quantity or structure 03; a range past `0xFFFF` 02; then the handler decides
+//! ([`Handler::authorize`]), and answers 02 for an address it does not have.
 //!
 //! **Modbus has no authentication.** Every client that reaches a server can read and write
 //! everything its handler exposes, and a CRC or a matching transaction id says nothing
 //! about who sent a request. Bind to loopback or keep the server on a segmented network
-//! or behind a VPN; [`Server::units`] limits which unit ids answer, nothing more.
+//! or behind a VPN; [`Server::units`] limits which unit ids answer, and
+//! [`Handler::authorize`] which requests run, not who sends them.
 //!
 //! [AP §6]: https://modbus.org/modbus-specifications
 
@@ -40,8 +41,33 @@ use crate::{MAX_ADU, rtu, tcp};
 /// [`Exception::IllegalFunction`], so implement only what the device has.
 ///
 /// Mask write (22) and read/write (23) are composed from the read and write methods.
-/// `unit` is the unit addressed: one server can stand in for several devices.
+/// `unit` is the unit addressed: one server can stand in for several devices. On a serial
+/// line it is 0 for a broadcast write, which every device carries out and none answers.
 pub trait Handler {
+    /// Decide whether a request may run, before anything is executed; the default allows
+    /// every one. `Err` is the exception to answer; a refused broadcast is dropped.
+    ///
+    /// The request is well-formed: unknown structures and impossible ranges were answered
+    /// already. Here a device becomes read-only, or a gateway forwards only some units:
+    ///
+    /// ```
+    /// use modbus_kit::server::Handler;
+    /// use modbus_kit::{Exception, Request, UnitId};
+    ///
+    /// struct ReadOnly;
+    ///
+    /// impl Handler for ReadOnly {
+    ///     fn authorize(&mut self, _: UnitId, request: &Request<'_>) -> Result<(), Exception> {
+    ///         if request.is_read_only() { Ok(()) } else { Err(Exception::IllegalFunction) }
+    ///     }
+    ///     // … the tables the device has
+    /// }
+    /// ```
+    fn authorize(&mut self, unit: UnitId, request: &Request<'_>) -> Result<(), Exception> {
+        let _ = (unit, request);
+        Ok(())
+    }
+
     /// 01: set the coils in `span`; `out` starts all off.
     fn read_coils(&mut self, unit: UnitId, span: Span, out: &mut BitsMut<'_>) -> Result<(), Exception> {
         let _ = (unit, span, out);
@@ -109,42 +135,59 @@ pub trait Handler {
     }
 }
 
+/// Pass every data method on to `$inner`; `authorize` is each implementation's own.
+macro_rules! forward {
+    ($self:ident => $inner:expr) => {
+        fn read_coils(&mut $self, u: UnitId, s: Span, out: &mut BitsMut<'_>) -> Result<(), Exception> {
+            $inner.read_coils(u, s, out)
+        }
+        fn read_discrete_inputs(&mut $self, u: UnitId, s: Span, out: &mut BitsMut<'_>) -> Result<(), Exception> {
+            $inner.read_discrete_inputs(u, s, out)
+        }
+        fn read_holding_registers(&mut $self, u: UnitId, s: Span, out: &mut [u16]) -> Result<(), Exception> {
+            $inner.read_holding_registers(u, s, out)
+        }
+        fn read_input_registers(&mut $self, u: UnitId, s: Span, out: &mut [u16]) -> Result<(), Exception> {
+            $inner.read_input_registers(u, s, out)
+        }
+        fn write_coils(&mut $self, u: UnitId, address: u16, values: Bits<'_>) -> Result<(), Exception> {
+            $inner.write_coils(u, address, values)
+        }
+        fn write_registers(&mut $self, u: UnitId, address: u16, values: Words<'_>) -> Result<(), Exception> {
+            $inner.write_registers(u, address, values)
+        }
+        fn device_object(&$self, u: UnitId, id: u8) -> Option<&[u8]> {
+            $inner.device_object(u, id)
+        }
+        fn custom(&mut $self, u: UnitId, function: u8, data: &[u8], out: &mut [u8]) -> Result<usize, Exception> {
+            $inner.custom(u, function, data, out)
+        }
+    };
+}
+
 impl<H: Handler + ?Sized> Handler for &mut H {
-    fn read_coils(&mut self, unit: UnitId, span: Span, out: &mut BitsMut<'_>) -> Result<(), Exception> {
-        (**self).read_coils(unit, span, out)
+    fn authorize(&mut self, unit: UnitId, request: &Request<'_>) -> Result<(), Exception> {
+        (**self).authorize(unit, request)
     }
-    fn read_discrete_inputs(
-        &mut self,
-        unit: UnitId,
-        span: Span,
-        out: &mut BitsMut<'_>,
-    ) -> Result<(), Exception> {
-        (**self).read_discrete_inputs(unit, span, out)
+    forward!(self => (**self));
+}
+
+/// A handler behind a rule that sees each request first; a refusal answers 01.
+#[cfg(feature = "std")]
+pub(crate) struct Gate<'h, H: ?Sized, F> {
+    pub(crate) handler: &'h mut H,
+    pub(crate) allow: F,
+}
+
+#[cfg(feature = "std")]
+impl<H: Handler + ?Sized, F: FnMut(UnitId, &Request<'_>) -> bool> Handler for Gate<'_, H, F> {
+    fn authorize(&mut self, unit: UnitId, request: &Request<'_>) -> Result<(), Exception> {
+        if !(self.allow)(unit, request) {
+            return Err(Exception::IllegalFunction);
+        }
+        self.handler.authorize(unit, request)
     }
-    fn read_holding_registers(&mut self, unit: UnitId, span: Span, out: &mut [u16]) -> Result<(), Exception> {
-        (**self).read_holding_registers(unit, span, out)
-    }
-    fn read_input_registers(&mut self, unit: UnitId, span: Span, out: &mut [u16]) -> Result<(), Exception> {
-        (**self).read_input_registers(unit, span, out)
-    }
-    fn write_coils(&mut self, unit: UnitId, address: u16, values: Bits<'_>) -> Result<(), Exception> {
-        (**self).write_coils(unit, address, values)
-    }
-    fn write_registers(&mut self, unit: UnitId, address: u16, values: Words<'_>) -> Result<(), Exception> {
-        (**self).write_registers(unit, address, values)
-    }
-    fn device_object(&self, unit: UnitId, id: u8) -> Option<&[u8]> {
-        (**self).device_object(unit, id)
-    }
-    fn custom(
-        &mut self,
-        unit: UnitId,
-        function: u8,
-        data: &[u8],
-        out: &mut [u8],
-    ) -> Result<usize, Exception> {
-        (**self).custom(unit, function, data, out)
-    }
+    forward!(self => self.handler);
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -419,7 +462,7 @@ fn is_request_function(pdu: &[u8]) -> bool {
 fn answer<H: Handler + ?Sized>(unit: UnitId, pdu: &[u8], handler: &mut H, out: &mut [u8]) -> usize {
     let function = pdu.first().copied().unwrap_or(0);
     let result = match Request::decode(pdu) {
-        Ok(request) => execute(unit, &request, handler, out),
+        Ok(request) => handler.authorize(unit, &request).and_then(|()| execute(unit, &request, handler, out)),
         Err(e) => Err(e),
     };
     match result {

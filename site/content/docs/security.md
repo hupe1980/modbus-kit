@@ -1,7 +1,10 @@
 +++
 title = "Security"
-description = "What Modbus can and cannot protect, Modbus/TCP Security (TLS, port 802) with modbus-kit, what it guarantees on hostile input, and how to deploy it."
+description = "Modbus has no authentication. How to deploy it safely, and how to use Modbus/TCP Security (mutual TLS, port 802, roles) from Rust with rustls or native-tls."
 weight = 60
+
+[extra]
+seo_title = "Modbus/TCP Security (TLS, port 802) in Rust"
 +++
 
 ## What Modbus cannot do
@@ -49,28 +52,44 @@ let power = inverter.read_holding_registers(40_083, 2)?;
 - **The client reconnects through your function** before the next request after a
   loss; a request is never sent twice. `from_stream` takes a stream once and does not
   reconnect.
-- **`get_ref()` is the TLS session**, e.g. for the device's certificate.
+- **`get_ref()` is the TLS session**, e.g. for the device's certificate; `None` after a
+  loss, until the next request.
 
 A device or simulator serves TLS with `TcpServer::serve_with`. Every limit of `serve`
 applies, and the idle timeout closes a peer that never finishes its handshake.
 
+### Who may do what
+
 {% <rust> %}
 ```rust,no_run
 # fn tls(tcp: std::net::TcpStream) -> std::io::Result<std::net::TcpStream> { Ok(tcp) }
+# fn role(_: &std::net::TcpStream) -> Option<String> { None }
 use std::sync::{Arc, Mutex};
 use modbus_kit::{TcpServer, server::Memory};
 
 let device = Arc::new(Mutex::new(Memory::<0, 0, 100, 0>::new()));
 // e.g. Ok(rustls::StreamOwned::new(ServerConnection::new(config)?, tcp))
-TcpServer::bind("0.0.0.0:802")?.serve_with(&device, |tcp| tls(tcp))?;
+TcpServer::bind("0.0.0.0:802")?.serve_with(&device, |tcp| tls(tcp), |tls, unit, request| {
+    match role(tls).as_deref() {
+        Some("Operator") => true,
+        Some("ReadOnly") => request.is_read_only(),
+        _ => false, // no role, or an unknown one
+    }
+})?;
 # Ok::<(), std::io::Error>(())
 ```
 {% </rust> %}
 
-Refuse peers in the TLS configuration (rustls' `WebPkiClientVerifier`, wrapped to
-require a role). The handler sees requests, not peers: **per-request authorization by
-role is not provided**. A resumed TLS session sends no certificate, so keep the role with
-the session.
+The two halves of the specification's rule go in two places:
+
+- **Who may connect** is the TLS configuration: rustls' `WebPkiClientVerifier` refuses a
+  client without a certificate of your CA during the handshake.
+- **Who may do what** is the third argument of `serve_with`. It sees every request, with
+  its connection, before anything runs; `false` answers exception 01. Read the role from
+  the certificate in the session at each request, as here: a resumed TLS session sends no
+  certificate, but the session still has it. Which role may do what is your
+  configuration, never a default of this crate; a peer that may do everything takes
+  `|_, _, _| true`.
 
 **Secure SunSpec devices** use an ECDSA certificate and offer TLS 1.2
 `ECDHE_ECDSA_WITH_AES_128_GCM_SHA256` or `…_AES_128_CCM_8` (TLS 1.3: `AES_128_GCM_SHA256`,

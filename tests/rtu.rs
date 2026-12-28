@@ -241,3 +241,85 @@ fn function_23_is_sized_by_its_read_count() {
     let Received::Reply { reply, .. } = client.receive(&reply) else { panic!() };
     assert_eq!(reply.result().unwrap().registers().unwrap(), [1, 2]);
 }
+
+fn echoing(unit: u8, request: &Request<'_>) -> (Client, Vec<u8>) {
+    let mut client = Client::rtu().with_local_echo();
+    let mut out = [0; MAX_ADU];
+    let n = client.send(unit, request, &mut out).unwrap();
+    (client, out[..n].to_vec())
+}
+
+#[test]
+fn a_local_echo_is_taken_off_the_line_and_only_then_an_answer_counts() {
+    let write = Request::write_single_register(4, 0x1234);
+    let (mut client, sent) = echoing(17, &write);
+    for cut in 0..sent.len() {
+        assert_eq!(client.receive(&sent[..cut]), Received::NeedMore, "cut {cut}");
+    }
+    assert_eq!(client.receive(&sent), Received::Discarded { why: Discard::Echo, consumed: sent.len() });
+    assert!(client.is_waiting(), "the echo of a write is not its reply");
+    // The device's reply is the same frame again.
+    assert!(matches!(client.receive(&sent), Received::Reply { .. }));
+
+    // Noise before the echo is skipped; echo and reply may arrive in one piece.
+    let (mut client, sent) = echoing(17, &read());
+    let mut bytes = vec![0x00, 0xFF];
+    bytes.extend(&sent);
+    bytes.extend(frame(17, &[0x03, 0x04, 0, 1, 0, 2]));
+    assert_eq!(drive(&mut client, &bytes), ["reply"]);
+}
+
+#[test]
+fn a_standard_function_without_a_type_is_found_by_content_too() {
+    let cases: [(u8, &[u8], &[u8]); 8] = [
+        (0x07, &[], &[0x6D]),
+        (0x08, &[0, 0, 0xA5, 0x37], &[0, 0, 0xA5, 0x37]),
+        (0x0B, &[], &[0xFF, 0xFF, 0x01, 0x08]),
+        (0x0C, &[], &[8, 0, 0, 1, 8, 1, 0x21, 0x20, 0]),
+        (0x11, &[], &[3, 1, 0xFF, 9]),
+        (0x14, &[7, 6, 0, 4, 0, 1, 0, 1], &[4, 3, 6, 0x0D, 0xFE]),
+        (0x15, &[9, 6, 0, 4, 0, 7, 0, 1, 6, 0xAF], &[9, 6, 0, 4, 0, 7, 0, 1, 6, 0xAF]),
+        (0x18, &[4, 0xDE], &[0, 6, 0, 2, 1, 0xB8, 0x12, 0x84]),
+    ];
+    for (function, request, reply) in cases {
+        let mut client = waiting(17, &Request::custom(function, request).unwrap());
+        let mut pdu = vec![function];
+        pdu.extend(reply);
+        let mut bytes = frame(17, &pdu);
+        let len = bytes.len();
+        for cut in 0..len {
+            assert_eq!(client.receive(&bytes[..cut]), Received::NeedMore, "{function:02x} cut {cut}");
+        }
+        bytes.push(0x55); // whatever follows is not part of it
+        let Received::Reply { consumed, .. } = client.receive(&bytes) else { panic!("{function:02x}") };
+        assert_eq!(consumed, len, "{function:02x}");
+    }
+}
+
+#[test]
+fn over_tcp_silence_keeps_a_partial_frame_of_any_function() {
+    let mut client = Client::rtu_over_tcp();
+    client.send(17, &Request::custom(0x41, &[1]).unwrap(), &mut [0; MAX_ADU]).unwrap();
+    let reply = frame(17, &[0x41, 9, 8, 7]);
+    for cut in 0..reply.len() {
+        assert_eq!(client.idle(&reply[..cut]), Received::NeedMore, "cut {cut}");
+    }
+    assert!(matches!(client.idle(&reply), Received::Reply { .. }));
+}
+
+#[test]
+fn the_checksum_matches_its_definition_bit_by_bit() {
+    for seed in seeds(200) {
+        let mut rng = Rng::new(seed);
+        let n = rng.range(0, 254) as usize;
+        let data = rng.bytes(n);
+        let mut crc = 0xFFFF_u16;
+        for byte in &data {
+            crc ^= u16::from(*byte);
+            for _ in 0..8 {
+                crc = if crc & 1 == 1 { (crc >> 1) ^ 0xA001 } else { crc >> 1 };
+            }
+        }
+        assert_eq!(rtu::crc16(&data), crc);
+    }
+}

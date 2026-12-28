@@ -1,7 +1,10 @@
 +++
 title = "Modbus in ten minutes"
-description = "What Modbus is: the four data tables, 0-based addresses, units, the PDU, TCP and RTU frames, function codes with their limits, and exception codes."
+description = "The Modbus protocol explained: four data tables, 0-based addresses (40001 is 0), units, TCP and RTU frames, function codes with limits, exception codes."
 weight = 5
+
+[extra]
+seo_title = "Modbus explained: registers, function codes, exceptions"
 +++
 
 Modbus is a request/response protocol from 1979 that most industrial and energy devices
@@ -92,5 +95,5 @@ an exception code:
 | 0B | gateway target device failed to respond | the device behind the gateway did not answer |
 
 In modbus-kit an exception is `Error::Exception(e)`, and `error.is_retryable()` is true
-for 05, 06, 0A and 0B. The specifications are free from the
-[Modbus Organization](https://modbus.org/modbus-specifications).
+for 06, 0A and 0B, not for 05: the device is still carrying the request out. The
+specifications are free from the [Modbus Organization](https://modbus.org/modbus-specifications).

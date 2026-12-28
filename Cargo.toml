@@ -1,6 +1,6 @@
 [package]
 name = "modbus-kit"
-version = "0.3.1"
+version = "0.4.0"
 edition = "2024"
 rust-version = "1.85"
 description = "Modbus TCP (plain or TLS), RTU (RS-485) and RTU over TCP clients and servers: sans-I/O, no_std, no allocation, no dependencies"
@@ -19,7 +19,7 @@ exclude = ["fuzz"]
 
 [features]
 default = ["std"]
-# The blocking `TcpClient`, `RtuClient` and `TcpServer`. Adds no dependency.
+# The blocking `TcpClient`, `RtuClient`, `TcpServer` and `RtuServer`. Adds no dependency.
 std = []
 
 # No dependencies, on purpose: the core builds anywhere, and `just deny` keeps it so.
